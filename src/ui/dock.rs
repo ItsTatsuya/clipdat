@@ -8,6 +8,7 @@ use gpui::{
 };
 
 use super::{
+    anim::mix,
     app::{Clipdat, Drag, Opt, LANES_GAP, LANE_H},
     theme::*,
     widgets::*,
@@ -15,7 +16,7 @@ use super::{
 use crate::{backend::settings::Mode, fmt, planner::Look};
 
 /// The ruler above the film strip, and the strip.
-const RULER_H: f32 = 22.0;
+pub const RULER_H: f32 = 22.0;
 const STRIP_H: f32 = 58.0;
 const TILE_W: f32 = STRIP_H * 16.0 / 9.0;
 const HANDLE_W: f32 = 12.0;
@@ -32,7 +33,7 @@ fn tenths(t: f64) -> String {
 }
 
 impl Clipdat {
-    pub fn dock(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let w = un(window.viewport_size().width);
         div()
             .id("dock")
@@ -55,7 +56,7 @@ impl Clipdat {
                             .pt(px(10.))
                             .flex()
                             .child(self.labels(cx))
-                            .child(self.timeline(cx)),
+                            .child(self.timeline(window, cx)),
                     )
                     .child(self.export_row(w, cx)),
             )
@@ -95,7 +96,14 @@ impl Clipdat {
                     .gap(px(6.))
                     .whitespace_nowrap()
                     .font_features(tnum())
-                    .child(div().text_size(tx(19.)).child(fmt::long(self.time)))
+                    .child(
+                        div()
+                            .relative()
+                            .text_size(tx(19.))
+                            // Only its place, while the live layer draws it.
+                            .child(div().when(self.layered, |d| d.opacity(0.)).child(fmt::long(self.time)))
+                            .child(self.probe_box("dock-clock")),
+                    )
                     .when(total, |d| d.child(div().text_color(text3()).child(format!("/ {}", fmt::long(self.duration))))),
             )
             .when(total, |d| d.child(vline(24.).mr(px(6.))))
@@ -273,6 +281,8 @@ impl Clipdat {
         let (w, h) = if i.rotated { (i.height, i.width) } else { (i.width, i.height) };
         let full = if (w as f64 / h.max(1) as f64 - 16.0 / 9.0).abs() < 0.02 { "16:9" } else { "Full" };
         let current = self.settings.adv.crop.clone();
+        let at = ["src", "11", "916"].iter().position(|v| *v == current).map(|i| 4. + i as f32 * 38.);
+        let at = at.map(|y| self.glide("shape-at", y, y, 190));
         div()
             .absolute()
             .top(px(top))
@@ -291,8 +301,10 @@ impl Clipdat {
                     .flex_col()
                     .gap(px(2.))
                     .children(panel_face(19.))
+                    .when_some(at, |d, y| d.child(div().absolute().top(px(y)).left(px(4.)).w(px(54.)).h(px(36.)).rounded(px(15.)).bg(rgb(0x46454b))))
                     .children([("src", full, "The whole picture"), ("11", "1:1", "Square, from the middle"), ("916", "9:16", "Upright for phones, from the middle")].into_iter().map(|(v, l, hint)| {
-                        let on = current == v;
+                        let on = (current == v) as u8 as f32;
+                        let on = self.glide(SharedString::from(format!("shape-{v}")), on, on, 160);
                         div()
                             .id(v)
                             .relative()
@@ -303,8 +315,7 @@ impl Clipdat {
                             .items_center()
                             .justify_center()
                             .text_size(tx(14.))
-                            .text_color(if on { text() } else { text2() })
-                            .when(on, |d| d.bg(rgb(0x46454b)))
+                            .text_color(mix(text2(), text(), on))
                             .cursor_pointer()
                             .hover(|s| s.text_color(text()))
                             .child(l)
@@ -318,7 +329,7 @@ impl Clipdat {
             .into_any_element()
     }
 
-    fn timeline(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = self.probe("timeline");
         let width = bounds.map(|b| un(b.size.width)).unwrap_or(0.0);
         let (v0, span) = self.tl_view();
@@ -327,7 +338,7 @@ impl Clipdat {
         let lanes_top = RULER_H + STRIP_H + LANES_GAP + 3.0;
         let total_h = if self.lanes > 0 { lanes_top + self.lanes as f32 * LANE_H - 5.0 } else { RULER_H + STRIP_H };
 
-        let hover = self.hover_tl.filter(|_| self.menu.is_none() && self.drag.is_none()).zip(bounds).map(|(x, b)| x - un(b.origin.x));
+        let hover = self.hover_line().filter(|_| !self.layered);
         div()
             .id("timeline")
             .relative()
@@ -347,16 +358,19 @@ impl Clipdat {
                             .right_0()
                             .h(px(total_h - RULER_H))
                             .overflow_hidden()
-                            .child(self.film(width, v0, span))
+                            .child(self.film(width, v0, span, window, cx))
                             .when(self.lanes > 0, |d| d.child(self.waveforms(lanes_top - RULER_H, v0, span)))
                             .children(self.segs.iter().enumerate().map(|(i, g)| self.part(i, x_of(g.a), x_of(g.b), g.b - g.a, width, total_h - RULER_H, cx))),
                     )
                     .children(self.flags(width, &x_of))
                     .when_some(hover, |el, x| el.child(div().absolute().top(px(RULER_H)).h(px(total_h - RULER_H)).left(px(x)).w(px(1.)).bg(rgba_white(0x60))))
-                    .when((-1.0..=width + 1.0).contains(&x_of(self.time)), |el| {
+                    .when(!self.layered && (-1.0..=width + 1.0).contains(&x_of(self.time)), |el| {
                         el.child(div().absolute().top(px(8.)).h(px(total_h - 8.)).left(px(x_of(self.time) - 1.)).w(px(2.)).rounded(px(1.)).bg(red()))
                     })
-                    .when_some(hover, |el, x| el.child(self.preview(x, width, v0 + (x / width) as f64 * span, total_h - RULER_H + 8.)))
+                    .when_some(hover, |el, x| {
+                        let e = self.glide("tl-preview", 0., 1., 130);
+                        el.child(self.preview(x, width, v0 + (x / width) as f64 * span, total_h - RULER_H + 2. + 6. * e).opacity(e))
+                    })
             })
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 let d = ev.delta.pixel_delta(px(16.));
@@ -371,12 +385,12 @@ impl Clipdat {
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 this.hover_tl = Some(un(ev.position.x));
-                cx.notify();
+                this.notify_live(cx);
             }))
             .on_hover(cx.listener(|this, h: &bool, _, cx| {
                 if !*h {
                     this.hover_tl = None;
-                    cx.notify();
+                    this.notify_live(cx);
                 }
             }))
             .on_mouse_down(
@@ -385,6 +399,28 @@ impl Clipdat {
                     this.begin_drag(Drag::Timeline, ev.position.x, cx);
                 }),
             )
+    }
+
+    /// Where the mouse is in the timeline.
+    pub fn hover_line(&self) -> Option<f32> {
+        let b = self.probe("timeline")?;
+        self.hover_tl.filter(|_| self.menu.is_none() && self.drag.is_none()).map(|x| x - un(b.origin.x))
+    }
+
+    /// The thumbnail over the timeline or the progress bar, for the live layer.
+    pub fn live_previews(&self, glides: &mut super::anim::Glides) -> Vec<Div> {
+        if self.clip_e > 0.0 {
+            let Some((b, x)) = self.probe("timeline").zip(self.hover_line()) else { return Vec::new() };
+            let (width, (v0, span)) = (un(b.size.width), self.tl_view());
+            let e = glides.get("tl-preview".into(), 0., 1., 130);
+            let t = v0 + (x / width.max(1.)) as f64 * span;
+            return vec![super::live::over(b).child(self.preview(x, width, t, un(b.size.height) - RULER_H + 2. + 6. * e).opacity(e))];
+        }
+        let e = glides.get("seek-preview".into(), 0., self.hover_seek.is_some() as u8 as f32, 130);
+        let Some(b) = self.probe("seek").filter(|_| e > 0.001) else { return Vec::new() };
+        let (width, x) = (un(b.size.width), self.preview_x - un(b.origin.x));
+        let t = (x / width.max(1.)).clamp(0., 1.) as f64 * self.duration.max(0.001);
+        vec![super::live::over(b).child(self.preview(x, width, t, 34. - 6. * (1. - e)).opacity(e))]
     }
 
     fn ruler(&self, width: f32, v0: f64, span: f64) -> Div {
@@ -447,7 +483,7 @@ impl Clipdat {
     }
 
     /// Thumbnails, darkened outside the parts.
-    fn film(&self, width: f32, v0: f64, span: f64) -> Div {
+    fn film(&self, width: f32, v0: f64, span: f64, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let n = (width / TILE_W).round().max(1.0) as usize;
         let tile = width / n as f32;
         let x_of = |t: f64| ((t - v0) / span) as f32 * width;
@@ -477,7 +513,9 @@ impl Clipdat {
                 let t = v0 + (i as f64 + 0.5) / n as f64 * span;
                 let round = |d: Div| d.when(i == 0, |d| d.rounded_l(px(13.))).when(i == n - 1, |d| d.rounded_r(px(13.)));
                 round(div().w(px(tile)).h_full().flex_none().bg(rgb(0x17171a))).when_some(fmt::nearest(&self.thumbs, t), |d, th| {
-                    let pic = img(PathBuf::from(&th.path)).size_full().object_fit(ObjectFit::Cover);
+                    let there = super::home::ready(&th.path, window, cx) as u8 as f32;
+                    let e = self.glide(SharedString::from(th.path.clone()), there, there, 200);
+                    let pic = img(PathBuf::from(&th.path)).size_full().object_fit(ObjectFit::Cover).opacity(e);
                     d.child(pic.when(i == 0, |d| d.rounded_l(px(13.))).when(i == n - 1, |d| d.rounded_r(px(13.))))
                 })
             }))
@@ -526,14 +564,15 @@ impl Clipdat {
                         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
                         let n = (w / 3.) as usize;
                         let bin = |x: usize| ((v0 + x as f64 / n as f64 * span) / d * wave.len() as f64) as usize;
-                        for x in 0..n {
+                        // They don't overlap. As one layer, GPUI doesn't compare each with all others.
+                        window.paint_layer(|window| for x in 0..n {
                             // The loudest moment each bar covers, so short sounds don't vanish.
                             let (from, to) = (bin(x), bin(x + 1));
                             let v = wave.get(from..to.max(from + 1).min(wave.len())).and_then(|s| s.iter().max()).copied().unwrap_or(0);
                             let bar = (v as f32 / 255. * (h - 2.)).max(1.);
                             let at = point(b.origin.x + raw(x as f32 * 3.), b.origin.y + raw((h - bar) / 2.));
                             window.paint_quad(fill(Bounds::new(at, size(raw(2.), raw(bar))), color));
-                        }
+                        });
                     },
                 )
                 .absolute()

@@ -6,14 +6,14 @@
 
 | Piece | How |
 |---|---|
-| Video | mpv (sidecar) renders into a **child window** of the GPUI window (`--wid`), controlled over its JSON IPC pipe |
+| Video | mpv (sidecar) renders into a **child window** of the GPUI window (`--wid`), controlled over its JSON IPC pipe. That window has its own thread and exists before GPUI starts (`video_host` in `util.rs`), so a file given at launch loads while the interface is still starting |
 | UI over video | GPUI's DirectComposition target is *topmost*, so its transparent UI is composited **above** mpv's child window. The child window is disabled for input, so every click goes to GPUI |
 | Processing | FFmpeg 9.1 / ffprobe sidecars, with progress from `-progress pipe:1`, on a tokio runtime |
 | One FFmpeg | mpv is built from source against the **same shared FFmpeg DLLs** that ffmpeg/ffprobe use, so FFmpeg ships once |
 | Font / icons | Inter Regular (embedded) with tabular digits. Its hinting is stripped: with it, text below 14 px looks squeezed. A custom two-tone SVG icon set. Sizes in the UI code go through `px` and `tx` in `src/ui/theme.rs`, which scale them |
 | Brand | `assets/brand/logo.svg` is the source for `assets/icon.ico` (`scripts/make-icon.ps1`) and the in-app `logo` icon (copy the paths to `src/ui/icons.rs` by hand) |
 
-Measured during 1440p144 playback (release build): the UI process uses about 85 MB, at about 3% of one core while playing and 0.3% while paused. mpv adds about 245 MB for the 1440p decode buffers.
+Measured on a 144 Hz display with 1440p recordings (release build): the UI process uses about 100 MB. It takes 0.03% of one core while nothing happens, 0.3% during playback with the controls hidden, 1% with them shown and 4% in clip mode. mpv adds about 5.6% of a core and 200 MB, most of it for decoding.
 
 The plan and design notes are in `docs/PLAN.md`.
 
@@ -55,9 +55,18 @@ To change the logo, edit `assets/brand/logo.svg`, then run `pwsh scripts/make-ic
 
 ## Upgrading GPUI
 
-`vendor/gpui-pre-d3d11` is a copy of that crate with one change: `CreateTargetForHwnd(hwnd, true)` instead of `false`. It makes GPUI's DirectComposition target topmost. Without it the whole UI disappears behind mpv's child window as soon as a video is open, and no test notices. `build.rs` stops the build if the patched copy isn't used.
+Two crates are copies with changes.
 
-After a `gpui-kit` update: copy the new `gpui-pre-d3d11` from the cargo registry over `vendor/`, make the change again, and open a video to check that the controls show.
+`vendor/gpui-pre-d3d11` has one change: `CreateTargetForHwnd(hwnd, true)` instead of `false`. It makes GPUI's DirectComposition target topmost. Without it the whole UI disappears behind mpv's child window as soon as a video is open, and no test notices.
+
+`vendor/gpui-pre-windows` draws on demand. The original invalidates every window on every refresh of the display, 144 times a second with nothing to show. The vsync thread now sleeps until something asks for a frame:
+
+- `src/demand.rs` (new): who is awake and for how long. It still looks around once a second.
+- `platform.rs`: the vsync thread waits there, and draws the first frame after a sleep at once.
+- `window.rs`: implements `frame_waker` and `schedule_frame`, which GPUI already calls.
+- `events.rs`: messages that change how the window looks or where it is wake it too.
+
+`build.rs` stops the build if a patched copy isn't used. After a `gpui-kit` update: copy the new crates from the cargo registry over `vendor/`, make the changes again, open a video to check that the controls show, and check that the process uses no CPU while the start screen is left alone.
 
 ## Compression quality
 
@@ -106,6 +115,27 @@ The sample has to be 1440p with at least two audio tracks, 30 s or longer, with 
 ## Updates
 
 The app asks GitHub for the latest release once a day (`src/backend/update.rs`). To be offered, a release needs a tag like `v1.2.3` that matches `Cargo.toml`, and `Clipdat-Setup-1.2.3.exe` as `scripts/package.ps1` names it. GitHub adds the checksum by itself; without one the update is refused. Drafts and pre-releases are ignored. Dev builds read `CLIPDAT_UPDATE_URL`, to try an update from another server.
+
+## Opening fast
+
+- mpv compiles its shaders once and keeps them in `<cache>/shaders`. The first video after an install or a cleared cache takes longer.
+- ffprobe's answer is kept in `<cache>/posters/<key>/info.json`, so a recording listed on the start screen opens without waiting for it.
+- Nothing is behind the video: where mpv hasn't drawn, the desktop shows through. The start screen therefore stays up until mpv reports its first picture (350 ms at most), and `video_inset` / `place_video` keep the video's window from shrinking before the interface is drawn around it.
+- While the mouse rests on a recording, `prime` (`app.rs`) already loads it: hidden, muted and repeating its first 0.2 s, for at most 6 s. Being paused would not be enough. An idle graphics card only wakes up once a video plays, and that stalls the screen for 0.1 to 0.2 s.
+
+## Drawing little
+
+GPUI draws a whole view again when anything in it changes, so the aim is to change little and rarely.
+
+- `Clipdat`, the interface, is cached. What moves with the video or the mouse (clock, playhead, previews) is in `src/ui/live.rs`, a view on top of it. Use `notify_live` for those and `cx.notify` for the rest. While a menu, the settings or an animation is in the way, `sync_layered` hands them back to `Clipdat`.
+- `clock` (`app.rs`) decides whether a new time can be seen at all. While the controls are hidden, mpv only reports whole seconds and `catch_up` works out the rest.
+- There is no ticking. `arm_tick` sets one timer for whatever ends by itself next: a message, the controls, a download's progress. Something new that disappears after a time has to be added there.
+- Cards outside the window aren't built (`home.rs`), and their stills are scaled down to what is shown (`still.rs`).
+- Many small shapes that don't overlap belong in one `window.paint_layer`, or GPUI compares each with all others.
+
+Builds with debug assertions log every redraw to the file in `CLIPDAT_PROF`: when (ms), how long building it took (µs), and `w` for the window or `l` for the live layer.
+
+Animations go through `src/ui/anim.rs`. They are off when Windows' "Animation effects" setting is off.
 
 ## Known gaps
 

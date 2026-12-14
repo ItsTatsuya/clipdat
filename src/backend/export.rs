@@ -546,12 +546,11 @@ fn encoder_args(req: &ExportReq, video_kbps: u32) -> Vec<String> {
         (t, _) => t,
     };
     args.extend([s("-c:v"), s(encoder(&req.codec)), s("-preset"), a.preset.clone(), s("-tune"), s(tune)]);
-    // Only pass a profile the encoder accepts; 10-bit HEVC needs Main 10.
+    // 10-bit HEVC needs Main 10.
     let profile = match req.codec.as_str() {
         "hevc" if ten_bit => Some("main10"),
-        "hevc" => Some(if a.profile == "main10" { "main10" } else { "main" }),
         "av1" => None, // av1_nvenc has no -profile option
-        _ => ["high", "main", "baseline"].into_iter().find(|p| *p == a.profile).or(Some("high")),
+        c => Some(profile_for(c, &a.profile)),
     };
     if let Some(p) = profile {
         args.extend([s("-profile:v"), s(p)]);
@@ -609,6 +608,16 @@ fn encoder_args(req: &ExportReq, video_kbps: u32) -> Vec<String> {
     }
     args.extend([s("-fps_mode"), s(if a.vsync == "vfr" { "passthrough" } else { "cfr" })]);
     args
+}
+
+/// The profile that is used for `codec` when `picked` is set: that one, if the codec has it.
+pub fn profile_for(codec: &str, picked: &str) -> &'static str {
+    let all: &[&'static str] = match codec {
+        "hevc" => &["main", "main10"],
+        "av1" => &["main"],
+        _ => &["high", "main", "baseline"],
+    };
+    all.iter().find(|p| **p == picked).unwrap_or(&all[0])
 }
 
 /// The command shown in the Advanced panel (first segment).
@@ -1255,6 +1264,16 @@ mod tests {
     //! Real encodes against a sample file. Run with:
     //! CLIPDAT_BIN_DIR=bin CLIPDAT_SAMPLE=path/to/sample.mkv cargo test --release -- --nocapture --test-threads=1
     use super::*;
+
+    #[test]
+    fn every_codec_gets_a_profile_it_has() {
+        assert_eq!(profile_for("h264", "high"), "high");
+        assert_eq!(profile_for("h264", "baseline"), "baseline");
+        assert_eq!(profile_for("h264", "main10"), "high");
+        assert_eq!(profile_for("hevc", "high"), "main");
+        assert_eq!(profile_for("hevc", "main10"), "main10");
+        assert_eq!(profile_for("av1", "high"), "main");
+    }
 
     fn sample() -> Option<String> {
         std::env::var("CLIPDAT_SAMPLE").ok().filter(|p| Path::new(p).exists())

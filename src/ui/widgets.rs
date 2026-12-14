@@ -1,13 +1,17 @@
 //! Reusable pieces: icon buttons, segmented controls, switches, the themed dropdown, probes.
 
-use std::rc::Rc;
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     canvas, div, prelude::*, relative, svg, AnyElement, Context, Div, ElementId, Hsla, MouseButton, MouseDownEvent,
-    SharedString, Stateful, Svg, Window,
+    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful, Svg, Window,
 };
 
 use super::{
+    anim::{ease_out_cubic, lerp, mix, share, Glide},
     app::{Clipdat, Drag, Opt},
     icons,
     theme::*,
@@ -24,33 +28,29 @@ pub fn logo(size: f32) -> Div {
 
 /// The raised look every button and panel shares: a fill with an edge that is lighter at the top.
 /// Put these behind the content of a `relative` element.
-fn raised(r: f32, fill: impl Into<gpui::Fill>, hover: Option<Hsla>, top: u32, bottom: u32) -> [Div; 2] {
+fn raised(r: f32, fill: impl Into<gpui::Fill>, top: u32, bottom: u32) -> [Div; 2] {
     [
         div().absolute().inset_0().rounded(px(r)).bg(grad(top, bottom)),
-        div()
-            .absolute()
-            .inset(px(1.))
-            .rounded(px(r - 1.))
-            .bg(fill)
-            .when_some(hover, |d, h| d.group_hover("btn", move |s| s.bg(h))),
+        div().absolute().inset(px(1.)).rounded(px(r - 1.)).bg(fill),
     ]
 }
 
-pub fn btn_face(r: f32) -> [Div; 2] {
-    raised(r, btn(), Some(btn_hover()), 0x4b4a50, 0x37363b)
+/// `hover` is 0 to 1 (see `Clipdat::hover`).
+pub fn btn_face(r: f32, hover: f32) -> [Div; 2] {
+    raised(r, mix(btn(), btn_hover(), hover), 0x4b4a50, 0x37363b)
 }
 
 /// The picked one in a segmented control.
 pub fn picked_face(r: f32) -> [Div; 2] {
-    raised(r, gpui::rgb(0x37363b), None, 0x57565c, 0x403f45)
+    raised(r, gpui::rgb(0x37363b), 0x57565c, 0x403f45)
 }
 
-fn play_face(r: f32) -> [Div; 2] {
-    raised(r, gpui::rgb(0x403f45), Some(gpui::rgb(0x4a494f).into()), 0x626168, 0x4b4a50)
+fn play_face(r: f32, hover: f32) -> [Div; 2] {
+    raised(r, mix(gpui::rgb(0x403f45), gpui::rgb(0x4a494f), hover), 0x626168, 0x4b4a50)
 }
 
 pub fn panel_face(r: f32) -> [Div; 2] {
-    raised(r, grad(0x252527, 0x1d1d1f), None, 0x3d3d40, 0x29292b)
+    raised(r, grad(0x252527, 0x1d1d1f), 0x3d3d40, 0x29292b)
 }
 
 pub fn vline(h: f32) -> Div {
@@ -84,12 +84,18 @@ pub fn field_label(text: impl Into<SharedString>) -> Div {
 struct Tip {
     text: SharedString,
     keys: &'static [&'static str],
+    from: Instant,
 }
 
 impl gpui::Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = share(self.from.elapsed(), Duration::from_millis(130));
+        if t < 1. {
+            window.request_animation_frame();
+        }
+        let e = ease_out_cubic(t);
         // The outer padding keeps it off the cursor.
-        div().pt(px(6.)).pl(px(4.)).child(
+        div().pt(px(6. - 5. * (1. - e))).pl(px(4.)).opacity(e).child(
             div()
                 .flex()
                 .items_center()
@@ -131,19 +137,98 @@ pub fn key_cap(k: &'static str) -> Div {
 pub fn tip(text: impl Into<SharedString>, keys: &'static [&'static str]) -> impl FnOnce(Stateful<Div>) -> Stateful<Div> {
     use gpui::AppContext;
     let text = text.into();
-    move |el| el.tooltip(move |_, cx| cx.new(|_| Tip { text: text.clone(), keys }).into())
+    move |el| el.tooltip(move |_, cx| cx.new(|_| Tip { text: text.clone(), keys, from: Instant::now() }).into())
+}
+
+/// A list that scrolls smoothly (see `Clipdat::scroller`).
+pub struct Scroll {
+    handle: ScrollHandle,
+    glide: Glide,
+}
+
+impl Default for Scroll {
+    fn default() -> Self {
+        Scroll { handle: ScrollHandle::new(), glide: Glide::new(0., 170) }
+    }
 }
 
 impl Clipdat {
+    /// A value that glides to `to`. It starts at `first` when `key` wasn't on screen before.
+    pub fn glide(&self, key: impl Into<ElementId>, first: f32, to: f32, ms: u64) -> f32 {
+        self.glides.borrow_mut().get(key.into(), first, to, ms)
+    }
+
+    /// 0 to 1: how far the mouse is over an element with `hoverable`.
+    pub fn hover(&self, id: &ElementId) -> f32 {
+        self.glides.borrow_mut().hover(id)
+    }
+
+    /// Makes an element fade in and out of its hovered look: `.map(self.hoverable(id))`.
+    pub fn hoverable(&self, id: ElementId) -> impl FnOnce(Stateful<Div>) -> Stateful<Div> {
+        let me = self.me.clone();
+        move |el| {
+            el.on_hover(move |on, _, cx| {
+                let _ = me.update(cx, |this, cx| {
+                    this.glides.borrow_mut().set_hover(id.clone(), *on);
+                    cx.notify();
+                });
+            })
+        }
+    }
+
+    /// Lets `el` scroll through `inner`. GPUI jumps by whole steps of the wheel, this glides.
+    pub fn scroller(&self, id: impl Into<ElementId>, el: Stateful<Div>, inner: Div) -> Stateful<Div> {
+        let id = id.into();
+        let mut all = self.scrolls.borrow_mut();
+        let s = all.entry(id.clone()).or_default();
+        if s.glide.animating() {
+            let y = s.glide.follow(s.glide.target());
+            s.handle.set_offset(gpui::point(gpui::px(0.), gpui::px(-y)));
+            self.glides.borrow_mut().keep_going();
+        }
+        let me = self.me.clone();
+        el.overflow_y_scroll().track_scroll(&s.handle).child(inner.on_scroll(move |ev: &ScrollEvent, window, cx| {
+            // Touchpads send small steps that are smooth already.
+            if !matches!(ev.delta, ScrollDelta::Lines(l) if l.y.abs() >= 1.) {
+                return;
+            }
+            let by = f32::from(ev.delta.pixel_delta(window.line_height()).y);
+            cx.stop_propagation();
+            let _ = me.update(cx, |this, cx| {
+                if let Some(s) = this.scrolls.borrow_mut().get_mut(&id) {
+                    let now = -f32::from(s.handle.offset().y);
+                    let from = if s.glide.animating() { s.glide.target() } else { now };
+                    s.glide.jump(now);
+                    s.glide.follow((from - by).clamp(0., f32::from(s.handle.max_offset().y).max(0.)));
+                }
+                this.scrolled_at = Instant::now();
+                cx.notify();
+            });
+        }))
+    }
+
+    /// Unfolds `body` as `e` goes from 0 to 1.
+    pub fn unfold(&self, id: &'static str, e: f32, body: Div) -> Div {
+        let height = self.probe(id).map_or(0., |b| un(b.size.height));
+        let body = div().relative().w_full().child(self.probe_box(id)).child(body);
+        div().w_full().when(e < 0.999, |d| d.overflow_hidden().h(px(height * e)).opacity(e)).child(body)
+    }
+
+    /// Records the bounds of the `relative` element this is in, padding included.
+    pub fn probe_box(&self, id: impl Into<ElementId>) -> Div {
+        div().absolute().inset_0().child(self.probe_el(id))
+    }
+
     /// Records an element's window-space bounds (for drag math and menu anchors).
-    pub fn probe_el(&self, id: &'static str) -> impl IntoElement {
+    pub fn probe_el(&self, id: impl Into<ElementId>) -> impl IntoElement {
+        let id = id.into();
         let probes = self.probes.clone();
         let me = self.me.clone();
         canvas(
             move |bounds, _window, cx| {
                 let mut p = probes.borrow_mut();
-                if p.get(id) != Some(&bounds) {
-                    p.insert(id, bounds);
+                if p.get(&id) != Some(&bounds) {
+                    p.insert(id.clone(), bounds);
                     // Layout-dependent content (timeline tiles, menus) needs one more frame.
                     let me = me.clone();
                     cx.defer(move |cx| {
@@ -167,8 +252,10 @@ impl Clipdat {
         cx: &mut Context<Self>,
         on: impl Fn(&mut Clipdat, &mut Window, &mut Context<Clipdat>) + 'static,
     ) -> Stateful<Div> {
+        let id = id.into();
+        let h = self.hover(&id);
         div()
-            .id(id)
+            .id(id.clone())
             .size(px(box_size))
             .flex_none()
             .flex()
@@ -176,8 +263,10 @@ impl Clipdat {
             .justify_center()
             .rounded(px(box_size * 0.36))
             .cursor_pointer()
-            .hover(|s| s.bg(hover()))
-            .child(icon(name, size, text2()))
+            .bg(hover().opacity(h))
+            .active(|s| s.opacity(0.7))
+            .map(self.hoverable(id))
+            .child(icon(name, size, mix(text2(), text(), h)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 on(this, window, cx);
                 cx.notify();
@@ -196,9 +285,10 @@ impl Clipdat {
     ) -> Stateful<Div> {
         let label: SharedString = label.into();
         let fg = if primary { on_white() } else { text() };
+        let id = id.into();
+        let h = self.hover(&id);
         div()
-            .id(id)
-            .group("btn")
+            .id(id.clone())
             .relative()
             .h(px(38.))
             .when(label.is_empty(), |d| d.w(px(38.)))
@@ -212,8 +302,10 @@ impl Clipdat {
             .whitespace_nowrap()
             .cursor_pointer()
             .text_color(fg)
-            .when(primary, |d| d.bg(white()).hover(|s| s.bg(gpui::rgb(0xf5f5f8))))
-            .when(!primary, |d| d.children(btn_face(14.)))
+            .active(|s| s.opacity(0.75))
+            .map(self.hoverable(id))
+            .when(primary, |d| d.bg(mix(white(), gpui::rgb(0xfafafc), h)))
+            .when(!primary, |d| d.children(btn_face(14., h)))
             .when_some(icon_name, |d, n| d.child(icon(n, 19., if primary { gpui::rgb(0x5d5c63).into() } else { fg })))
             .when(!label.is_empty(), |d| d.child(div().child(label)))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -223,9 +315,9 @@ impl Clipdat {
     }
 
     pub fn play_button(&self, id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let h = self.hover(&id.into());
         div()
             .id(id)
-            .group("btn")
             .relative()
             .w(px(54.))
             .h(px(42.))
@@ -234,7 +326,9 @@ impl Clipdat {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .children(play_face(15.))
+            .active(|s| s.opacity(0.75))
+            .map(self.hoverable(id.into()))
+            .children(play_face(15., h))
             .child(div().child(icon(if self.paused { "play" } else { "pause" }, 22., text())))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_pause();
@@ -254,7 +348,19 @@ impl Clipdat {
         set: impl Fn(&mut Clipdat, T) + 'static,
     ) -> Div {
         let set = Rc::new(set);
+        // The picked look slides between the options. Where they are is known after the first frame.
+        const ALL: usize = usize::MAX;
+        let picked = opts.iter().position(|(v, label, _)| *v == value && !label.is_empty());
+        let spot = picked.and_then(|i| Some((self.probe((id, ALL))?, self.probe((id, i))?)));
+        let pill = spot.map(|(all, b)| {
+            let (x, w) = (un(b.origin.x - all.origin.x), un(b.size.width));
+            let key = |s: &str| SharedString::from(format!("{id}-{s}"));
+            (self.glide(key("x"), x, x, 190), self.glide(key("w"), w, w, 190))
+        });
         div()
+            .relative()
+            .child(self.probe_box((id, ALL)))
+            .when_some(pill, |d, (x, w)| d.child(div().absolute().top(px(4.)).left(px(x)).w(px(w)).h(px(34.)).children(picked_face(13.))))
             .flex()
             .flex_none()
             .items_center()
@@ -269,6 +375,7 @@ impl Clipdat {
                     return div().px(px(5.)).child(vline(18.)).into_any_element();
                 }
                 let on = v == value;
+                let lit = self.glide(SharedString::from(format!("{id}-lit{i}")), on as u8 as f32, on as u8 as f32, 160);
                 let set = set.clone();
                 div()
                     .id((id, i))
@@ -280,8 +387,9 @@ impl Clipdat {
                     .justify_center()
                     .when(full, |d| d.flex_1())
                     .whitespace_nowrap()
-                    .text_color(if on { text() } else { text2() })
-                    .when(on, |d| d.children(picked_face(13.)))
+                    .text_color(mix(text2(), text(), lit))
+                    .child(self.probe_box((id, i)))
+                    .when(on && pill.is_none(), |d| d.children(picked_face(13.)))
                     .when(disabled, |d| d.opacity(0.35))
                     .when(!disabled, |d| {
                         d.cursor_pointer().hover(|s| s.text_color(text())).on_click(cx.listener(move |this, _, _, cx| {
@@ -301,23 +409,25 @@ impl Clipdat {
         cx: &mut Context<Self>,
         set: impl Fn(&mut Clipdat, bool) + 'static,
     ) -> Stateful<Div> {
+        let id = id.into();
+        let e = self.glide(ElementId::NamedChild(std::sync::Arc::new(id.clone()), "on".into()), on as u8 as f32, on as u8 as f32, 170);
         div()
             .id(id)
             .w(px(42.))
             .h(px(25.))
             .flex_none()
             .rounded(px(12.5))
-            .bg(if on { white() } else { well() })
+            .bg(mix(well(), white(), e))
             .cursor_pointer()
             .relative()
             .child(
                 div()
                     .absolute()
                     .top(px(4.))
-                    .left(px(if on { 21. } else { 4. }))
+                    .left(px(lerp(4., 21., e)))
                     .size(px(17.))
                     .rounded(px(8.5))
-                    .bg(if on { on_white() } else { gpui::rgb(0x6f6f75).into() }),
+                    .bg(mix(gpui::rgb(0x6f6f75), on_white(), e)),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 set(this, !on);
@@ -354,10 +464,10 @@ impl Clipdat {
 
     /// A flat bar to drag: no knob, the filled part just ends.
     pub fn slider(&self, id: &'static str, frac: f32, drag: Drag, cx: &mut Context<Self>) -> Stateful<Div> {
-        let held = self.drag == Some(drag);
+        let held = self.glide(SharedString::from(format!("{id}-held")), 0., (self.drag == Some(drag)) as u8 as f32, 120);
+        let h = self.hover(&id.into());
         div()
             .id(id)
-            .group("bar")
             .relative()
             .h(px(22.))
             .w_full()
@@ -365,7 +475,8 @@ impl Clipdat {
             .items_center()
             .cursor_pointer()
             .child(self.probe_el(id))
-            .child(bar(if held { 8. } else { 4. }, frac, white()).when(!held, |d| d.group_hover("bar", |s| s.h(px(6.)))))
+            .map(self.hoverable(id.into()))
+            .child(bar(4. + 2. * h + 2. * held, frac, white()))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                 this.begin_drag(drag, ev.position.x, cx);
                 cx.stop_propagation();
@@ -386,9 +497,11 @@ impl Clipdat {
         let opts: Vec<Opt> = items.iter().map(|(_, o)| o.clone()).collect();
         let values: Rc<Vec<T>> = Rc::new(items.into_iter().map(|(v, _)| v).collect());
         let set = Rc::new(set);
+        let h = self.hover(&id.into());
+        let open = self.menu.as_ref().is_some_and(|m| m.id == id) as u8 as f32;
+        let open = self.glide(SharedString::from(format!("{id}-open")), open, open, 160);
         div()
             .id(id)
-            .group("btn")
             .relative()
             .h(px(40.))
             .w_full()
@@ -399,10 +512,11 @@ impl Clipdat {
             .items_center()
             .gap(px(8.))
             .cursor_pointer()
-            .children(btn_face(14.))
+            .map(self.hoverable(id.into()))
+            .children(btn_face(14., h.max(open)))
             .child(self.probe_el(id))
             .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
-            .child(icon("chev", 18., text2()))
+            .child(chevron(open))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.menu.as_ref().is_some_and(|m| m.id == id) {
                     this.close_menu();
@@ -463,8 +577,13 @@ pub fn badge(t: impl Into<SharedString>) -> Div {
     div().min_w(px(36.)).px(px(8.)).py(px(3.)).flex().justify_center().rounded(px(13.)).bg(btn()).text_size(tx(13.5)).whitespace_nowrap().font_features(tnum()).child(t.into())
 }
 
-/// A checkbox, without its label.
-pub fn check_box(on: bool, size: f32) -> Div {
+/// Points down, and up at `open` = 1.
+pub fn chevron(open: f32) -> Svg {
+    icon("chev", 18., text2()).with_transformation(gpui::Transformation::rotate(gpui::percentage(open * 0.5)))
+}
+
+/// A checkbox, without its label. `on` is 0 to 1.
+pub fn check_box(on: f32, size: f32) -> Div {
     div()
         .size(px(size))
         .flex_none()
@@ -472,8 +591,10 @@ pub fn check_box(on: bool, size: f32) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .when(on, |d| d.bg(white()).child(icon("check", size * 0.75, on_white())))
-        .when(!on, |d| d.bg(gpui::rgb(0x1a1a1d)).border_1().border_color(line2()))
+        .bg(mix(gpui::rgb(0x1a1a1d), white(), on))
+        .border_1()
+        .border_color(mix(line2(), white(), on))
+        .when(on > 0., |d| d.child(icon("check", size * lerp(0.4, 0.75, on), on_white().opacity(on))))
 }
 
 pub fn rgba_white(alpha: u8) -> Hsla {

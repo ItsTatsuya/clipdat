@@ -1,6 +1,9 @@
 //! Window frame, player controls, overlays, jobs, menus.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, point, prelude::*, relative, rgb, AnyElement,
@@ -9,7 +12,8 @@ use gpui::{
 };
 
 use super::{
-    app::{Clipdat, Drag, GAP, TITLEBAR_H},
+    anim::{ease_out_cubic, lerp, share},
+    app::{Clipdat, Drag, OpenMenu, FADE, FLASH, GAP, OSD, TITLEBAR_H},
     theme::*,
     widgets::*,
 };
@@ -18,19 +22,44 @@ use crate::fmt;
 /// Id of the audio track menu (see `Clipdat::audio_button`).
 pub const AUDIO_MENU: &str = "audio";
 
+/// Dev builds count redraws into the file named by `CLIPDAT_PROF`: how many, and microseconds
+/// spent building each.
+#[cfg(debug_assertions)]
+pub mod prof {
+    use std::{cell::RefCell, io::Write, time::Instant};
+    thread_local!(static LOG: RefCell<Option<std::fs::File>> = RefCell::new(std::env::var_os("CLIPDAT_PROF").and_then(|p| std::fs::File::create(p).ok())));
+    pub struct Span(Instant);
+    pub fn start() -> Span {
+        Span(Instant::now())
+    }
+    impl Span {
+        pub fn built(self, what: char) {
+            let build = self.0.elapsed().as_micros();
+            LOG.with_borrow_mut(|f| if let Some(f) = f {
+                let _ = writeln!(f, "{} {build} {what}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+            });
+        }
+    }
+}
+
 impl Render for Clipdat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(debug_assertions)]
+        let prof = prof::start();
         let has = self.path.is_some();
-        self.clip_e = self.clip_tw.follow(has && self.clip_on);
+        self.unhide();
+        self.sync_home();
+        self.clip_e = self.clip_tw.follow(has && self.clip_ready());
         self.sheet_e = self.sheet_tw.follow(has && self.clip_on && self.sheet_open);
         self.drag_e = self.drag_tw.follow(matches!(self.drag, Some(Drag::Seek | Drag::Volume)));
         self.idle_e = self.idle_tw.follow(self.idle);
-        if [&self.clip_tw, &self.sheet_tw, &self.drag_tw, &self.idle_tw].iter().any(|t| t.animating()) {
-            window.request_animation_frame();
+        self.settings_e = self.settings_tw.follow(self.settings_open);
+        if [&self.clip_tw, &self.sheet_tw, &self.drag_tw, &self.idle_tw, &self.settings_tw].iter().any(|t| t.animating()) {
+            self.glides.borrow_mut().keep_going();
         }
+        self.sync_timeline();
         self.layout_dock(window);
         self.sync_room(window, cx);
-        self.sync_margins(window);
         self.sync_audio();
         self.sync_crop();
         self.sync_need(cx);
@@ -39,7 +68,25 @@ impl Render for Clipdat {
         self.sync_extra_input(window, cx);
         self.fit_window(window, cx);
         let e = self.clip_e;
-        div()
+        let home = self.home_e;
+        if self.menu_out.as_ref().is_some_and(|(_, t)| t.elapsed() >= FADE) {
+            self.menu_out = None;
+        }
+        self.sync_layered();
+        let menus: Vec<AnyElement> = [
+            self.menu_out.as_ref().map(|(m, t)| {
+                self.glides.borrow_mut().keep_going();
+                self.menu_popup(m, 1. - share(t.elapsed(), FADE), false, cx).into_any_element()
+            }),
+            self.menu.as_ref().map(|m| {
+                let e = self.glide(SharedString::from(format!("menu-{}", m.id)), 0., 1., 150);
+                self.menu_popup(m, e, true, cx).into_any_element()
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let root = div()
             .id("root")
             .relative()
             .size_full()
@@ -54,7 +101,7 @@ impl Render for Clipdat {
                 // A quick flick off the timeline can skip its own "pointer left" event.
                 if this.hover_tl.is_some() && !this.probe("timeline").is_some_and(|b| b.contains(&ev.position)) {
                     this.hover_tl = None;
-                    cx.notify();
+                    this.notify_live(cx);
                 }
                 if this.drag.is_none() {
                     this.video_move(ev.position, ev.pressed_button == Some(MouseButton::Left), window);
@@ -69,12 +116,15 @@ impl Render for Clipdat {
             }))
             .when(self.drag.is_some(), |d| d.child(self.drag_tracker()))
             .child(self.video_surface(cx))
-            .when(!has, |d| d.child(self.home(window, cx)))
-            .when(has && e > 0.001, |d| d.child(self.frame()))
-            .when_some(self.flash.filter(|_| has), |d, (name, _)| d.child(self.flash_icon(name)))
+            // The window is see-through until mpv has drawn something.
+            .when(has && !self.shown && !self.swapping, |d| d.child(div().absolute().inset_0().bg(black())))
+            .when(has && self.is_slow(), |d| d.child(self.loading()))
+            .when(e > 0.001, |d| d.child(self.frame()))
+            .when_some(self.flash.filter(|_| has), |d, (name, at)| d.child(self.flash_icon(name, at)))
+            .when(home > 0.001, |d| d.child(self.home(window, cx)))
             .child(self.titlebar(window, cx))
             .when(has && e > 0.001, |d| d.child(self.shape_switch(cx)))
-            .when(has && e < 0.999, |d| d.child(self.osc(window, cx)))
+            .when(home < 0.999 && e < 0.999 && (has || self.info.is_some()), |d| d.child(self.osc(window, cx)))
             .when(has && e > 0.001, |d| {
                 d.child(
                     div()
@@ -89,18 +139,21 @@ impl Render for Clipdat {
             })
             .child(self.job_cards(cx))
             .when(has && self.sheet_e > 0.001, |d| d.child(self.options(window, cx)))
-            .when_some(self.osd.clone(), |d, (t, _)| d.child(self.osd_label(t)))
+            .when_some(self.osd.clone(), |d, (t, at)| d.child(self.osd_label(t, at)))
             .child(self.toast_list())
-            .when(self.settings_open, |d| d.child(self.settings_modal(cx)))
-            .when(self.menu.is_some(), |d| d.child(self.menu_popup(cx)))
+            .when(self.settings_e > 0.001, |d| d.child(self.settings_modal(cx)))
+            .children(menus);
+        if self.glides.borrow_mut().end_frame() {
+            window.request_animation_frame();
+        }
+        self.arm_tick(cx);
+        #[cfg(debug_assertions)]
+        prof.built('w');
+        root
     }
 }
 
 const CAPTION_W: f32 = 46.;
-
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
 
 impl Clipdat {
     /// While a slider / timeline drag is live, follow the mouse at the *window* level.
@@ -161,6 +214,9 @@ impl Clipdat {
     fn frame(&self) -> impl IntoElement {
         let (x, top, bottom) = self.video_inset();
         let r = GAP * self.clip_e;
+        // The window's size can be a moment ahead of this on the way. Nothing is behind the video,
+        // so reach a little over its edge.
+        let bottom = bottom + 100. * self.clip_e * (1. - self.clip_e);
         let side = || div().absolute().bg(win()).occlude();
         div()
             .absolute()
@@ -183,17 +239,38 @@ impl Clipdat {
             )
     }
 
-    fn flash_icon(&self, name: &'static str) -> impl IntoElement {
+    /// Three dots that take turns, while a slow file opens.
+    fn loading(&self) -> impl IntoElement {
+        self.glides.borrow_mut().keep_going();
+        let t = self.opened_at.elapsed().as_secs_f32();
+        div().absolute().inset_0().flex().items_center().justify_center().gap(px(9.)).children((0..3).map(|i| {
+            let on = ((t * 5. - i as f32 * 0.9).sin() + 1.) / 2.;
+            div().size(px(9.)).rounded(px(4.5)).bg(text().opacity(lerp(0.2, 0.85, on)))
+        }))
+    }
+
+    fn flash_icon(&self, name: &'static str, at: Instant) -> impl IntoElement {
         let (x, top, bottom) = self.video_inset();
+        self.glides.borrow_mut().keep_going();
+        let t = share(at.elapsed(), FLASH);
+        // Grows a little all the way, and fades in the second half.
+        let s = lerp(0.8, 1.12, ease_out_cubic(t));
+        let a = (t * 8.).min(1.) * (1. - ((t - 0.45) / 0.55).max(0.));
         div().absolute().top(px(top)).bottom(px(bottom)).left(px(x)).right(px(x)).flex().items_center().justify_center().child(
-            div().size(px(76.)).rounded(px(26.)).bg(tag_bg()).flex().items_center().justify_center().child(icon(name, 32., text())),
+            div().size(px(76. * s)).rounded(px(26. * s)).opacity(a).bg(tag_bg()).flex().items_center().justify_center().child(icon(name, 32. * s, text())),
         )
     }
 
-    fn osd_label(&self, t: SharedString) -> impl IntoElement {
+    fn osd_label(&self, t: SharedString, at: Instant) -> impl IntoElement {
+        let e = self.glide("osd", 0., 1., 140);
+        let out = share(at.elapsed().saturating_sub(OSD), FADE);
+        if out > 0. {
+            self.glides.borrow_mut().keep_going();
+        }
         div()
             .absolute()
-            .top(px(TITLEBAR_H + 14.))
+            .top(px(TITLEBAR_H + 14. - 8. * (1. - e)))
+            .opacity(e * (1. - out))
             .left(px(GAP + 14.))
             .px(px(14.))
             .py(px(8.))
@@ -205,7 +282,9 @@ impl Clipdat {
 
     fn titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fs = window.is_fullscreen();
-        let has = self.path.is_some();
+        // How much of this belongs to the player, next to the start screen.
+        let player = 1. - self.home_e;
+        let choose = self.home_e.max(self.clip_e);
         let wide = un(window.viewport_size().width) >= 860.;
         let caption = |id: &'static str, name: &'static str, area: WindowControlArea, close: bool| {
             div()
@@ -233,8 +312,8 @@ impl Clipdat {
             .pl(px(18.))
             .opacity(1. - self.idle_e)
             // Keeps the title readable on a bright video.
-            .when(has && self.clip_e < 1., |d| {
-                let a = 0.8 * (1. - self.clip_e);
+            .when(player > 0. && self.clip_e < 1., |d| {
+                let a = 0.8 * (1. - self.clip_e) * player;
                 d.child(
                     div()
                         .absolute()
@@ -250,17 +329,18 @@ impl Clipdat {
             // (they'd all hit-test as HTCAPTION).
             .child(div().id("drag").absolute().top_0().bottom_0().left_0().right(px(if fs { 0. } else { CAPTION_W * 3. })).window_control_area(WindowControlArea::Drag).occlude())
             .child(
-                div().absolute().left_0().right_0().flex().justify_center().child(
-                    div().max_w(relative(if wide { 0.42 } else { 0.3 })).overflow_hidden().whitespace_nowrap().text_ellipsis().when(has, |d| {
+                div().absolute().left_0().right_0().flex().justify_center().opacity(player).child(
+                    div().max_w(relative(if wide { 0.42 } else { 0.3 })).overflow_hidden().whitespace_nowrap().text_ellipsis().when(player > 0., |d| {
                         let l = &self.label;
                         d.child(if l.when.is_empty() { l.title.clone() } else { format!("{} · {}", l.title, l.when) })
                     }),
                 ),
             )
             .child(div().mr(px(6.)).child(logo(30.)))
-            .when(has, |d| {
+            .when(player > 0.001, |d| {
                 d.child(
-                    self.button("home", Some("home"), if wide { "Recordings" } else { "" }, false, cx, |this, w, cx| this.close_file(w, cx))
+                    self.button("home", Some("home"), if wide { "Recordings" } else { "" }, false, cx, |this, w, cx| if this.path.is_some() { this.close_file(w, cx) })
+                        .opacity(player)
                         .occlude()
                         .map(tip("Back to your recordings", &[])),
                 )
@@ -271,9 +351,10 @@ impl Clipdat {
                 let label = if un(window.viewport_size().width) >= 1150. { label } else { String::new() };
                 d.child(self.button("update", Some("update"), label, false, cx, |this, _, cx| this.next_update_step(cx)).font_features(tnum()).occlude().map(tip(hint, &[])))
             })
-            .when(!has || self.clip_e > 0.5, |d| {
+            .when(choose > 0.001, |d| {
                 d.child(
                     self.button("choose", Some("folder"), if wide { "Open file" } else { "" }, false, cx, |this, w, cx| this.open_dialog(w, cx))
+                        .opacity(choose)
                         .occlude()
                         .map(tip("Or drop a video anywhere in this window", &["Ctrl", "O"])),
                 )
@@ -305,7 +386,7 @@ impl Clipdat {
             .right_0()
             .flex()
             .justify_center()
-            .opacity((1. - self.idle_e) * (1. - self.clip_e))
+            .opacity((1. - self.idle_e) * (1. - self.clip_e) * (1. - self.home_e))
             .child(
                 div()
                     .id("osc")
@@ -332,7 +413,13 @@ impl Clipdat {
                             .text_size(tx(14.))
                             .font_features(tnum())
                             .opacity(dim(volume))
-                            .child(div().min_w(px(34.)).child(fmt::short(self.time)))
+                            .child(
+                                div()
+                                    .relative()
+                                    .min_w(px(34.))
+                                    .child(div().when(self.layered, |d| d.opacity(0.)).child(fmt::short(self.time)))
+                                    .child(self.probe_box("osc-clock")),
+                            )
                             .child(self.seek_bar(cx))
                             .child(div().min_w(px(34.)).flex().justify_end().text_color(text2()).child(fmt::short(self.duration))),
                     )
@@ -392,9 +479,9 @@ impl Clipdat {
             )
     }
 
-    /// A bar that swells to `held` px while dragged. `e` is 1 while it is.
-    fn live_bar(&self, frac: f32, e: f32, held: f32, color: gpui::Hsla) -> Div {
-        bar(lerp(4., held, e), frac, color).when(e < 0.01, |d| d.group_hover("bar", |s| s.h(px(6.))))
+    /// A bar that swells to `held` px while dragged. `e` is 1 while it is. `id` is what it's in.
+    fn live_bar(&self, id: &'static str, frac: f32, e: f32, held: f32, color: gpui::Hsla) -> Div {
+        bar(lerp(4. + 2. * self.hover(&id.into()), held, e), frac, color)
     }
 
     /// Where the number floats above a bar while it's dragged.
@@ -409,7 +496,7 @@ impl Clipdat {
         let frac = (self.volume / 100.).min(1.) as f32;
         div()
             .id("volume")
-            .group("bar")
+            .map(self.hoverable("volume".into()))
             .relative()
             .w(px(w))
             .h(px(38.))
@@ -418,7 +505,7 @@ impl Clipdat {
             .items_center()
             .cursor_pointer()
             .child(self.probe_el("volume"))
-            .child(self.live_bar(frac, e, 10., if self.muted { rgb(0x97969d).into() } else { white() }))
+            .child(self.live_bar("volume", frac, e, 10., if self.muted { rgb(0x97969d).into() } else { white() }))
             .when(e > 0.01, |d| {
                 d.child(
                     self.bubble((frac * w).clamp(20., w - 20.), 33.).child(
@@ -452,9 +539,10 @@ impl Clipdat {
         let from = (self.drag_from / d) as f32;
         let hover_x = self.hover_seek.filter(|_| e < 0.01 && self.drag.is_none());
         let r = px(lerp(2., 7., e));
+        let preview = self.glide("seek-preview", 0., hover_x.is_some() as u8 as f32, 130);
+        let preview = if self.layered { 0. } else { preview };
         div()
             .id("seek")
-            .group("bar")
             .relative()
             .flex_1()
             .h(px(22.))
@@ -463,14 +551,15 @@ impl Clipdat {
             .items_center()
             .child(self.probe_el("seek"))
             .child(
-                self.live_bar(0., e, 14., white())
+                self.live_bar("seek", 0., e, 14., white())
                     // Parts that are being clipped.
                     .children(self.segs.iter().map(|g| {
                         div().absolute().top_0().bottom_0().bg(rgb(0x7d7c84)).left(relative((g.a / d) as f32)).w(relative(((g.b - g.a) / d) as f32))
                     }))
                     // The stretch skipped back over.
                     .when(e > 0.01 && from > p, |el| el.child(div().absolute().top_0().bottom_0().bg(rgb(0x97969d)).left(relative(p)).w(relative(from - p))))
-                    .child(div().absolute().left_0().top_0().bottom_0().rounded_l(r).when(p > 0.995, |d| d.rounded(r)).bg(white()).w(relative(p))),
+                    .child(self.probe_box("seek-fill"))
+                    .when(!self.layered, |el| el.child(div().absolute().left_0().top_0().bottom_0().rounded_l(r).when(p > 0.995, |d| d.rounded(r)).bg(white()).w(relative(p)))),
             )
             // Where playback was before the drag.
             .when(e > 0.01, |el| el.child(div().absolute().top_0().bottom_0().w(px(2.)).ml(px(-1.)).left(relative(from)).bg(text().opacity(0.8 * e))))
@@ -502,20 +591,22 @@ impl Clipdat {
                     ),
                 )
             })
-            .when_some(hover_x.zip(bounds), |el, (x, b)| {
-                let rel = x - un(b.origin.x);
+            .when_some(bounds.filter(|_| preview > 0.001), |el, b| {
+                let rel = self.preview_x - un(b.origin.x);
                 let t = (rel / width.max(1.)).clamp(0., 1.) as f64 * d;
-                el.child(self.preview(rel, width, t, 34.))
+                el.child(self.preview(rel, width, t, 34. - 6. * (1. - preview)).opacity(preview))
             })
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                this.hover_seek = Some(un(ev.position.x));
-                cx.notify();
+                this.preview_x = un(ev.position.x);
+                this.hover_seek = Some(this.preview_x);
+                this.notify_live(cx);
             }))
             .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                this.glides.borrow_mut().set_hover("seek".into(), *h);
                 if !*h {
                     this.hover_seek = None;
-                    cx.notify();
                 }
+                cx.notify();
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                 this.begin_drag(Drag::Seek, ev.position.x, cx);
@@ -524,7 +615,7 @@ impl Clipdat {
     }
 
     /// Thumbnail + time above a seek surface. `x` is relative to the surface.
-    pub fn preview(&self, x: f32, width: f32, t: f64, bottom: f32) -> AnyElement {
+    pub fn preview(&self, x: f32, width: f32, t: f64, bottom: f32) -> Div {
         const W: f32 = 208.;
         let th = fmt::nearest(&self.thumbs, t).map(|t| PathBuf::from(&t.path));
         let left = (x - W / 2.).clamp(-8., (width - W + 8.).max(-8.));
@@ -551,7 +642,6 @@ impl Clipdat {
                 )
             })
             .child(div().px(px(9.)).py(px(2.)).rounded(px(8.)).bg(tag_bg()).text_size(tx(13.5)).font_features(tnum()).child(fmt::short(t)))
-            .into_any_element()
     }
 
     /// Shows which audio tracks are playing (and go into the clip); opens the track picker.
@@ -563,6 +653,7 @@ impl Clipdat {
             many => format!("{} tracks", many.len()),
         };
         let open = self.menu.as_ref().is_some_and(|m| m.id == AUDIO_MENU);
+        let lit = self.hover(&AUDIO_MENU.into()).max(self.glide("audio-open", 0., open as u8 as f32, 140));
         div()
             .id(AUDIO_MENU)
             .relative()
@@ -573,10 +664,10 @@ impl Clipdat {
             .items_center()
             .gap(px(9.))
             .rounded(px(14.))
-            .when(open, |d| d.bg(hover()))
+            .bg(hover().opacity(lit))
             .cursor_pointer()
-            .text_color(text2())
-            .hover(|s| s.bg(hover()).text_color(text()))
+            .text_color(super::anim::mix(text2(), text(), lit))
+            .map(self.hoverable(AUDIO_MENU.into()))
             .child(self.probe_el(AUDIO_MENU))
             .child(icon("lanes", 19., text2()))
             .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
@@ -602,6 +693,7 @@ impl Clipdat {
 
     /// The checkbox of one audio track.
     pub fn track_check(&self, id: &'static str, i: usize, on: bool, size: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let e = self.glide(SharedString::from(format!("{id}{i}")), on as u8 as f32, on as u8 as f32, 140);
         div()
             .id((id, i))
             .min_w(px(0.))
@@ -609,8 +701,8 @@ impl Clipdat {
             .items_center()
             .gap(px(if size < 20. { 9. } else { 11. }))
             .cursor_pointer()
-            .text_color(if on { text() } else { text2() })
-            .child(check_box(on, size))
+            .text_color(super::anim::mix(text2(), text(), e))
+            .child(check_box(e, size))
             .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.track_name(i)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_track(i);
@@ -623,7 +715,7 @@ impl Clipdat {
             .absolute()
             .right(px(GAP + 14.))
             // Above the player's controls, or the dock.
-            .bottom(px(if self.path.is_some() { lerp(134., self.dock_h + GAP + 28., self.clip_e) } else { GAP }))
+            .bottom(px(lerp(lerp(134., self.dock_h + GAP + 28., self.clip_e), GAP, self.home_e)))
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -660,8 +752,16 @@ impl Clipdat {
                 };
                 let bar_color = if e.state == "error" { red() } else { white() };
                 let prog = if e.state == "done" { 1.0 } else { e.progress as f32 };
+                let prog = self.glide(("job-progress", id as usize), prog, prog, 350);
+                let here = self.glide(("job-in", id as usize), 0., 1., 260);
+                let gone = j.gone.map_or(0., |t| share(t.elapsed(), FADE));
+                if gone > 0. {
+                    self.glides.borrow_mut().keep_going();
+                }
                 div()
                     .id(("job", id as usize))
+                    .left(px(40. * (1. - here)))
+                    .opacity(here * (1. - gone))
                     .occlude()
                     .relative()
                     .w(px(400.))
@@ -701,7 +801,11 @@ impl Clipdat {
                             .child(if running {
                                 self.ib(("cancel", id as usize), "stop", 16., 34., cx, move |this, _, _| this.cancel_job(id))
                             } else {
-                                self.ib(("dismiss", id as usize), "x", 17., 34., cx, move |this, _, _| this.jobs.retain(|j| j.id != id))
+                                self.ib(("dismiss", id as usize), "x", 17., 34., cx, move |this, _, _| {
+                                    if let Some(j) = this.jobs.iter_mut().find(|j| j.id == id) {
+                                        j.gone.get_or_insert_with(Instant::now);
+                                    }
+                                })
                             }),
                     )
                     .when(e.state == "done", |d| {
@@ -730,7 +834,16 @@ impl Clipdat {
             .items_center()
             .gap(px(6.))
             .children(self.toasts.iter().map(|t| {
+                let here = share(t.from.elapsed(), Duration::from_millis(220));
+                let left = share(t.until.saturating_duration_since(Instant::now()), FADE);
+                if here < 1. || left < 1. {
+                    self.glides.borrow_mut().keep_going();
+                }
+                let here = ease_out_cubic(here);
                 div()
+                    .relative()
+                    .top(px(-14. * (1. - here)))
+                    .opacity(here * left)
                     .max_w(px(560.))
                     .px(px(15.))
                     .py(px(10.))
@@ -747,9 +860,11 @@ impl Clipdat {
             }))
     }
 
-    fn menu_popup(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let m = self.menu.as_ref().unwrap();
+    /// `live` is false for one that's on its way out.
+    fn menu_popup(&self, m: &OpenMenu, e: f32, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let a = m.anchor;
+        // Comes out of its button.
+        let slide = px(7. * (1. - e));
         let audio = m.id == AUDIO_MENU;
         let mut rows: Vec<AnyElement> = Vec::new();
         if audio {
@@ -819,12 +934,13 @@ impl Clipdat {
         deferred(
             anchored()
                 // The audio button sits near the bottom of the window, so its menu opens upwards.
-                .when(audio, |m| m.anchor(gpui::Anchor::BottomLeft).position(point(a.origin.x, a.origin.y - px(6.))))
-                .when(!audio, |m| m.position(point(a.origin.x, a.origin.y + a.size.height + px(6.))))
+                .when(audio, |m| m.anchor(gpui::Anchor::BottomLeft).position(point(a.origin.x, a.origin.y - px(6.) + slide)))
+                .when(!audio, |m| m.position(point(a.origin.x, a.origin.y + a.size.height + px(6.) - slide)))
                 .snap_to_window_with_margin(px(8.)).child(
                 div()
-                    .id("menu")
-                    .occlude()
+                    .id(("menu", live as usize))
+                    .opacity(e)
+                    .when(live, |d| d.occlude())
                     .min_w(a.size.width)
                     .max_h(px(380.))
                     .overflow_y_scroll()
@@ -837,10 +953,12 @@ impl Clipdat {
                     .font_family(FONT)
                     .text_size(tx(15.))
                     .text_color(text())
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.close_menu();
-                        cx.notify();
-                    }))
+                    .when(live, |d| {
+                        d.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.close_menu();
+                            cx.notify();
+                        }))
+                    })
                     .children(rows),
             ),
         )

@@ -3,6 +3,8 @@ pub mod app;
 mod dock;
 mod home;
 pub mod icons;
+pub mod live;
+pub mod still;
 mod settings_view;
 mod sheet;
 pub mod theme;

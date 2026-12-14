@@ -905,11 +905,12 @@ dependencies = [
 
 [[package]]
 name = "clipdat"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
  "gpui-kit",
+ "image",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -3043,8 +3044,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre-windows"
 version = "0.3.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04e1ede9f667cf0963cd268c308f547e66a23b66f756ef55bf638c097b516504"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_windows 0.35.3",

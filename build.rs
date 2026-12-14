@@ -1,13 +1,13 @@
-/// Cargo only warns when a `[patch]` no longer matches (after a GPUI upgrade), but without it the
-/// whole UI is hidden behind the video. A crate that comes from a path has no `source` in the lockfile.
+/// Cargo only warns when a `[patch]` no longer matches (after a GPUI upgrade), but without the one
+/// the whole UI is hidden behind the video, and without the other it draws all the time. A crate
+/// that comes from a path has no `source` in the lockfile.
 fn check_gpui_patch() {
     println!("cargo:rerun-if-changed=Cargo.lock");
     let lock = std::fs::read_to_string("Cargo.lock").unwrap_or_default().replace('\r', "");
-    let patched = lock
-        .split("[[package]]")
-        .filter(|p| p.contains("name = \"gpui-pre-d3d11\""))
-        .all(|p| !p.contains("source = "));
-    assert!(patched, "vendor/gpui-pre-d3d11 is not in use: update it (docs/DEVELOPMENT.md, \"Upgrading GPUI\")");
+    for name in ["gpui-pre-d3d11", "gpui-pre-windows"] {
+        let patched = lock.split("[[package]]").filter(|p| p.contains(&format!("name = \"{name}\""))).all(|p| !p.contains("source = "));
+        assert!(patched, "vendor/{name} is not in use: update it (docs/DEVELOPMENT.md, \"Upgrading GPUI\")");
+    }
 }
 
 fn main() {

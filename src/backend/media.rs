@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use super::util::{bind_to_job, sidecar_cmd};
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioTrack {
     pub index: usize,
@@ -23,7 +23,7 @@ pub struct AudioTrack {
     pub sample_rate: u32,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaInfo {
     pub path: String,
@@ -37,6 +37,8 @@ pub struct MediaInfo {
     pub hdr: bool,
     /// Stored sideways and turned by a display matrix (phone videos).
     pub rotated: bool,
+    /// Width by height as shown, after rotation and with pixels that aren't square. 0 = unknown.
+    pub aspect: f64,
     pub bitrate: u64,
     pub size: u64,
     pub container: String,
@@ -102,7 +104,11 @@ pub async fn probe(path: &str) -> Result<MediaInfo> {
     if bitrate == 0 && duration > 0.0 {
         bitrate = (size as f64 * 8.0 / duration) as u64;
     }
+    let (w, h) = (num(&v["width"]), num(&v["height"]));
+    let sar = v["sample_aspect_ratio"].as_str().map_or(0.0, |s| rate(&s.replace(':', "/")));
+    let aspect = if h > 0.0 { w / h * if sar > 0.0 { sar } else { 1.0 } } else { 0.0 };
     Ok(MediaInfo {
+        aspect: if rotated && aspect > 0.0 { 1.0 / aspect } else { aspect },
         path: path.to_string(),
         duration,
         start: num(&fmt["start_time"]),
@@ -118,6 +124,30 @@ pub async fn probe(path: &str) -> Result<MediaInfo> {
         container: fmt["format_name"].as_str().unwrap_or_default().to_string(),
         audio,
     })
+}
+
+fn info_file(cache_root: &Path, path: &str) -> PathBuf {
+    cache_root.join("posters").join(cache_key(path)).join("info.json")
+}
+
+/// What an earlier `probe_once` found out about this file, without waiting for ffprobe.
+pub fn known(cache_root: &Path, path: &str) -> Option<MediaInfo> {
+    serde_json::from_str(&std::fs::read_to_string(info_file(cache_root, path)).ok()?).ok()
+}
+
+/// `probe`, remembered per file.
+pub async fn probe_once(cache_root: &Path, path: &str) -> Result<MediaInfo> {
+    if let Some(i) = known(cache_root, path) {
+        return Ok(i);
+    }
+    let file = info_file(cache_root, path);
+    let info = probe(path).await?;
+    if let (Some(dir), Ok(json)) = (file.parent(), serde_json::to_string(&info)) {
+        if tokio::fs::create_dir_all(dir).await.is_ok() {
+            let _ = tokio::fs::write(&file, json).await;
+        }
+    }
+    Ok(info)
 }
 
 /// Presentation times of every video keyframe (reads packets only, no decoding).
@@ -245,10 +275,12 @@ pub async fn poster(cache_root: &Path, mut r: Recording) -> Recording {
         r.duration = d.next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
         r.tracks = d.next().and_then(|x| x.parse().ok()).unwrap_or(0);
         r.poster = pic.exists().then(|| pic.to_string_lossy().into_owned());
+        // So that opening it doesn't have to wait for this.
+        let _ = probe_once(cache_root, &r.path).await;
         return r;
     }
     // Fails for a file that is still being recorded. It isn't cached then, so the next look retries.
-    let Ok(info) = probe(&r.path).await else { return r };
+    let Ok(info) = probe_once(cache_root, &r.path).await else { return r };
     (r.duration, r.tracks) = (info.duration, info.audio.len());
     if tokio::fs::create_dir_all(&dir).await.is_err() {
         return r;

@@ -33,7 +33,7 @@ There are no upload sites, no re-encoding guesswork, and no 400 MB files to trim
 - A clean, borderless window with a floating controller that gets out of the way.
 - Opens on your **recordings**, with a filter for each game and a button that clips the last 15 s, 30 s or 1 min of the newest one.
 - Thumbnail previews when you hover the seek bar, and frame-by-frame stepping.
-- Light on your PC: the interface uses about 85 MB of memory and almost no CPU while you watch.
+- Light on your PC: the interface uses about 100 MB of memory and almost no CPU while you watch.
 
 <p align="center">
   <img src="docs/screenshots/recordings.png" alt="The recordings page" width="420">

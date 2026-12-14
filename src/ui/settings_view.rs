@@ -3,6 +3,7 @@
 use gpui::{div, prelude::*, rgb, AnyElement, Context, Div, MouseButton, SharedString};
 
 use super::{
+    anim::mix,
     app::{Clipdat, Opt, SettingsTab, Updater},
     dock::SIZES,
     theme::*,
@@ -68,13 +69,18 @@ fn wide(control: impl IntoElement) -> Div {
 impl Clipdat {
     pub fn settings_modal(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.settings_tab;
+        let e = self.settings_e;
+        // The section fades in, and the picked look slides to its name.
+        let pane = self.glide(("pane-in", tab as usize), if self.settings_tw.animating() { 1. } else { 0. }, 1., 200);
+        let at = TABS.iter().position(|t| t.0 == tab).unwrap_or(0) as f32 * 45.;
+        let at = self.glide("nav", at, at, 200);
         let title = TABS.iter().find(|t| t.0 == tab).map_or("", |t| t.1);
         div()
             .id("scrim")
             .absolute()
             .inset_0()
             .occlude()
-            .bg(black().opacity(0.55))
+            .bg(black().opacity(0.55 * e))
             .flex()
             .items_center()
             .justify_center()
@@ -91,6 +97,8 @@ impl Clipdat {
                     .id("modal")
                     .occlude()
                     .relative()
+                    .top(px(16. * (1. - e)))
+                    .opacity(e)
                     .w(px(960.))
                     .h(px(690.))
                     .max_w_full()
@@ -112,8 +120,11 @@ impl Clipdat {
                             .flex_col()
                             .gap(px(3.))
                             .child(div().px(px(12.)).pt(px(8.)).pb(px(14.)).text_size(tx(19.)).child("Settings"))
-                            .children(TABS.into_iter().map(|(t, name, ic)| {
+                            .child(div().relative().flex().flex_col().gap(px(3.)).child(div().absolute().top(px(at)).left_0().right_0().h(px(42.)).children(picked_face(14.))).children(TABS.into_iter().map(|(t, name, ic)| {
                                 let on = tab == t;
+                                let lit = self.glide(SharedString::from(format!("nav-{name}")), on as u8 as f32, on as u8 as f32, 160);
+                                let h = self.hover(&name.into());
+                                let color = mix(text2(), text(), lit.max(h));
                                 div()
                                     .id(name)
                                     .relative()
@@ -124,13 +135,13 @@ impl Clipdat {
                                     .gap(px(11.))
                                     .rounded(px(14.))
                                     .cursor_pointer()
-                                    .text_color(if on { text() } else { text2() })
-                                    .when(on, |d| d.children(picked_face(14.)))
-                                    .hover(move |s| if on { s } else { s.bg(rgba_white(0x0c)).text_color(text()) })
-                                    .child(div().child(icon(ic, 19., if on { text() } else { text2() })))
+                                    .text_color(color)
+                                    .bg(rgba_white(0x0c).opacity(h * (1. - lit)))
+                                    .map(self.hoverable(name.into()))
+                                    .child(div().child(icon(ic, 19., color)))
                                     .child(div().child(name))
                                     .on_click(cx.listener(move |this, _, _, cx| this.open_settings(t, cx)))
-                            })),
+                            }))),
                     )
                     .child(
                         div()
@@ -153,14 +164,11 @@ impl Clipdat {
                                     .child(self.ib("settings-x", "x", 19., 36., cx, |this, _, _| this.settings_open = false).map(tip("Close", &["Esc"]))),
                             )
                             .child(
-                                div()
-                                    // A new id per section, so each starts at its top.
-                                    .id(("pane", tab as usize))
-                                    .flex_1()
-                                    .min_h(px(0.))
-                                    .mb(px(12.))
-                                    .overflow_y_scroll()
+                                self.scroller(("pane", tab as usize), div().id(("pane", tab as usize)).flex_1().min_h(px(0.)).mb(px(12.)), div()
                                     .px(px(24.))
+                                    .relative()
+                                    .top(px(10. * (1. - pane)))
+                                    .opacity(pane)
                                     .child(match tab {
                                         SettingsTab::General => self.tab_general(cx),
                                         SettingsTab::Playback => self.tab_playback(cx),
@@ -168,7 +176,7 @@ impl Clipdat {
                                         SettingsTab::Files => self.tab_files(cx),
                                         SettingsTab::Keys => self.tab_keys(),
                                         SettingsTab::About => self.tab_about(cx),
-                                    }),
+                                    })),
                             ),
                     ),
             )
@@ -406,7 +414,7 @@ impl Clipdat {
                         .child(div().mt(px(10.)).flex().flex_wrap().gap(px(7.)).children(tokens.into_iter().map(|(t, what)| {
                             div()
                                 .id(t)
-                                .group("btn")
+                                .map(self.hoverable(t.into()))
                                 .relative()
                                 .h(px(32.))
                                 .px(px(12.))
@@ -415,7 +423,7 @@ impl Clipdat {
                                 .gap(px(6.))
                                 .cursor_pointer()
                                 .text_size(tx(13.5))
-                                .children(btn_face(12.))
+                                .children(btn_face(12., self.hover(&t.into())))
                                 .child(div().child(icon("plus", 14., text2())))
                                 .child(div().child(what))
                                 .on_click(cx.listener(move |this, _, w, cx| {

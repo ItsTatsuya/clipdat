@@ -26,6 +26,13 @@ fn main() {
     }
 
     let (tx, rx) = smol::channel::unbounded();
+    // The video starts loading before anything else: the interface takes a moment to come up.
+    let mut settings = backend::settings::Settings::load();
+    let mpv = backend::mpv::Mpv::start(tx.clone(), backend::util::video_host(), &settings);
+    let opened = match (&mpv, file) {
+        (Ok(m), Some(f)) => Some(ui::app::Opened::play(m, &mut settings, f)),
+        _ => None,
+    };
     backend::instance::serve(tx.clone());
 
     gpui_kit::platform::application().with_assets(ui::icons::Assets).run(move |cx: &mut App| {
@@ -52,14 +59,16 @@ fn main() {
                     Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
                     _ => 0,
                 };
-                let view = cx.new(|cx| ui::app::Clipdat::new(window, cx, hwnd, tx, rx, file));
+                backend::util::attach_video(hwnd);
+                let view = cx.new(|cx| ui::app::Clipdat::new(window, cx, hwnd, tx, rx, settings, mpv, opened));
                 view.update(cx, |v, cx| v.focus.focus(window, cx));
                 let v2 = view.clone();
                 window.on_window_should_close(cx, move |_, cx| {
                     v2.update(cx, |v, _| v.on_quit());
                     true
                 });
-                cx.new(|cx| Root::new(view, window, cx))
+                let shell = cx.new(|cx| ui::live::Shell::new(view, cx));
+                cx.new(|cx| Root::new(shell, window, cx))
             });
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         // The window opens on the next turn of the event loop. Without one there is nothing to show.

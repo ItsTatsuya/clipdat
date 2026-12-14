@@ -1,22 +1,36 @@
 //! The start screen: the latest recording up front, the rest below, one click away.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use gpui::{div, img, prelude::*, AnyElement, Context, Div, ObjectFit, Window};
+use gpui::{div, img, prelude::*, AnyElement, Context, Div, ImgResourceLoader, ObjectFit, Resource, SharedString, Window};
 
 use super::{
     app::{Clipdat, GAP, TITLEBAR_H},
+    still::Still,
     theme::*,
     widgets::*,
 };
 use crate::{backend::media::Recording, fmt};
 
+const CARDS_GAP: f32 = 14.;
+
 fn label(r: &Recording) -> fmt::Label {
     fmt::recording(&r.path, Some(r.modified))
 }
 
-/// A still from the recording, with its length in the corner.
-fn still(r: &Recording, radius: f32) -> Div {
+/// Whether a picture can be drawn right now. If not, it's being read and this view is drawn again
+/// once it's there.
+pub fn ready(path: &str, window: &mut Window, cx: &mut Context<Clipdat>) -> bool {
+    window.use_asset::<ImgResourceLoader>(&Resource::Path(Path::new(path).into()), cx).is_some()
+}
+
+impl Clipdat {
+
+/// A still from the recording, with its length in the corner. It fades in when it's ready.
+fn still(&self, r: &Recording, radius: f32, big: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    let pic = r.poster.as_ref().and_then(|p| Still::get(p, big, window, cx));
+    let there = pic.is_some() as u8 as f32;
+    let e = self.glide(SharedString::from(format!("still-{radius}-{}", r.path)), there, there, 260);
     div()
         .relative()
         .rounded(px(radius))
@@ -24,10 +38,8 @@ fn still(r: &Recording, radius: f32) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .map(|d| match &r.poster {
-            Some(p) => d.child(img(PathBuf::from(p)).size_full().rounded(px(radius)).object_fit(ObjectFit::Cover)),
-            None => d.child(icon("film", 34., text3())),
-        })
+        .when(e < 1., |d| d.child(icon("film", 34., text3().opacity(1. - e)).absolute()))
+        .when_some(pic, |d, p| d.child(img(p).size_full().rounded(px(radius)).object_fit(ObjectFit::Cover).opacity(e)))
         .when(r.duration > 0.0, |d| {
             d.child(
                 div()
@@ -45,34 +57,44 @@ fn still(r: &Recording, radius: f32) -> Div {
         })
 }
 
-impl Clipdat {
-    pub fn home(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn home(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
         let (w, h) = (un(size.width), un(size.height));
+        let leaving = self.path.is_some();
+        // Comes up a little as it appears. On the way to a video it only fades.
+        let rise = if leaving { 0. } else { 16. * (1. - self.home_e) };
         // Occluded, or the click that opens a recording would also pause it.
-        div().id("home").absolute().inset_0().occlude().bg(win()).child(match self.recents.split_first() {
+        div().id("home").absolute().inset_0().occlude().bg(win()).opacity(self.home_e).child(match self.recents.split_first() {
             None => self.nothing_yet(cx).into_any_element(),
             Some((latest, rest)) => {
                 // Tall enough to enjoy, short enough to show that there is more below.
                 let hero = (h - TITLEBAR_H - 250.).clamp(270., 500.);
                 let cols = ((w - 2. * GAP) / 300.).floor().clamp(2., 6.) as u16;
                 let rest: Vec<&Recording> = rest.iter().filter(|r| self.game.is_empty() || label(r).title == self.game).collect();
-                div()
-                    .id("recents")
-                    .absolute()
-                    .top(px(TITLEBAR_H))
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .overflow_y_scroll()
+                // Those out of sight keep their place, but nothing is drawn there.
+                // The first is always drawn, as the measure for the others.
+                let first = self.probe("card").map(|b| (un(b.origin.y), un(b.size.height)));
+                let seen = move |i: usize| {
+                    let Some((top, tall)) = first else { return true };
+                    let y = top + (i / cols as usize) as f32 * (tall + CARDS_GAP);
+                    i == 0 || (y < h + tall && y > -2. * tall)
+                };
+                let tall = first.map_or(0., |f| f.1);
+                let list = div()
                     .px(px(GAP))
                     .pb(px(GAP))
-                    .child(self.latest(latest, hero, w < 1000., cx))
+                    .child(self.latest(latest, hero, w < 1000., window, cx))
                     .child(self.filter_row(w >= 900., cx))
-                    .child(div().grid().grid_cols(cols).gap(px(14.)).children(rest.into_iter().enumerate().map(|(i, r)| self.card(i, r, cx))))
-                    .into_any_element()
+                    .child(
+                        div().grid().grid_cols(cols).gap(px(CARDS_GAP)).children(
+                            rest.into_iter().enumerate().map(|(i, r)| if seen(i) { self.card(i, r, window, cx) } else { div().h(px(tall)).into_any_element() }),
+                        ),
+                    );
+                self.scroller("recents", div().id("recents").absolute().top(px(TITLEBAR_H + rise)).bottom_0().left_0().right_0(), list).into_any_element()
             }
         })
+        // What was clicked is opening already: no second click while this fades.
+        .when(leaving, |d| d.child(div().absolute().inset_0().occlude()))
     }
 
     fn open_recent(&mut self, path: &str, clip: Option<f64>, window: &mut Window, cx: &mut Context<Self>) {
@@ -86,7 +108,7 @@ impl Clipdat {
         }
     }
 
-    fn latest(&self, r: &Recording, height: f32, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn latest(&self, r: &Recording, height: f32, narrow: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let l = label(r);
         let mut facts = vec![l.when];
         if r.duration > 0.0 {
@@ -97,15 +119,18 @@ impl Clipdat {
         }
         let last = if self.hero_secs >= 60.0 { "1 min".to_string() } else { format!("{} s", self.hero_secs) };
         let (p1, p2, p3) = (r.path.clone(), r.path.clone(), r.path.clone());
+        let hovered = r.path.clone();
         let secs = self.hero_secs;
         div()
+            .id("hero")
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| this.prime(&hovered, *on, cx)))
             .relative()
             .h(px(height))
             .p(px(12.))
             .flex()
             .children(panel_face(20.))
             .child(
-                still(r, 14.)
+                self.still(r, 14., true, window, cx)
                     .id("latest")
                     .flex_1()
                     .min_w(px(0.))
@@ -183,21 +208,28 @@ impl Clipdat {
             .child(self.button("rec-dir", Some("folder"), "Change folder", false, cx, |this, w, cx| this.choose_recordings_dir(w, cx)))
     }
 
-    fn card(&self, i: usize, r: &Recording, cx: &mut Context<Self>) -> AnyElement {
+    fn card(&self, i: usize, r: &Recording, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let l = label(r);
-        let path = r.path.clone();
+        let (path, hovered) = (r.path.clone(), r.path.clone());
+        let h = self.hover(&("rec", i).into());
         div()
             .id(("rec", i))
-            .group("btn")
+            .active(|s| s.opacity(0.8))
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                this.glides.borrow_mut().set_hover(("rec", i).into(), *on);
+                this.prime(&hovered, *on, cx);
+                cx.notify();
+            }))
             .relative()
             .min_w(px(0.))
             .p(px(8.))
             .cursor_pointer()
-            .children(btn_face(20.))
+            .children(btn_face(20., h))
+            .when(i == 0, |d| d.child(self.probe_box("card")))
             .child(
                 div()
                     .relative()
-                    .child(still(r, 13.).w_full().h(px(160.)))
+                    .child(self.still(r, 13., window.viewport_size().width > px(2600.), window, cx).w_full().h(px(160.)))
                     .child(div().px(px(6.)).pt(px(10.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(l.title))
                     .child(div().px(px(6.)).pt(px(1.)).pb(px(4.)).text_size(tx(13.5)).text_color(text2()).child(l.when)),
             )

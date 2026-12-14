@@ -1,6 +1,6 @@
 [package]
 name = "clipdat"
-version = "1.0.0"
+version = "1.0.1"
 description = "Clipdat - native video player and clipper"
 license = "MIT"
 repository = "https://github.com/ItsTatsuya/clipdat"
@@ -23,6 +23,8 @@ smol = "2"
 winreg = "0.56"
 ureq = { version = "3.6", default-features = false, features = ["native-tls", "platform-verifier"] }
 sha2 = "0.11"
+# The one GPUI uses, to scale stills down (src/ui/still.rs).
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
@@ -31,6 +33,8 @@ windows = { version = "0.101", features = [
   "Win32_Graphics_Dwm",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Shell",
+  "Win32_UI_Accessibility",
+  "Win32_UI_HiDpi",
   "Win32_System_Diagnostics_Debug",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_System_LibraryLoader",
@@ -49,6 +53,8 @@ windows = { version = "0.101", features = [
 # the video (see docs/DEVELOPMENT.md, "Upgrading GPUI"). build.rs checks that the patch is in use.
 [patch.crates-io]
 gpui-pre-d3d11 = { path = "vendor/gpui-pre-d3d11" }
+# Draws when something changed instead of on every vsync (src/demand.rs).
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 
 [build-dependencies]
 winresource = "0.1"

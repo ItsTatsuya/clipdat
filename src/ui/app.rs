@@ -29,7 +29,10 @@ use crate::backend::{
     update::{self, Update},
     util, Event,
 };
-use super::theme::{un, SCALE};
+use super::{
+    anim::{lerp, Glide, Glides, Tween},
+    theme::{un, SCALE},
+};
 use crate::planner::{self, Look, Need, Plan, Source, Wish};
 
 pub const TITLEBAR_H: f32 = 60.0;
@@ -63,6 +66,81 @@ fn free_spot(segs: &[Seg], time: f64, duration: f64) -> Option<Seg> {
     let b = (a + 10.0).min(next);
     (b - a >= 0.5).then_some(Seg { a, b })
 }
+
+/// A video mpv was told to play.
+pub struct Opened {
+    path: String,
+    /// Known if this file was listed or opened before.
+    info: Option<MediaInfo>,
+    listen: Listen,
+    start: Option<f64>,
+}
+
+impl Opened {
+    /// Doesn't need the window, so a video opened from Explorer loads while that is being made.
+    pub fn play(mpv: &Mpv, settings: &mut Settings, path: String) -> Self {
+        let paused = !settings.autoplay;
+        Self::load(mpv, settings, path, paused, false)
+    }
+
+    fn load(mpv: &Mpv, settings: &mut Settings, path: String, paused: bool, looping: bool) -> Self {
+        let info = media::known(&backend::settings::cache_dir(), &path);
+        let listen = match &info {
+            Some(i) => {
+                pick_audio(settings, i);
+                export::listen(&settings.adv, &i.audio)
+            }
+            None => Listen::Auto,
+        };
+        let start = if settings.resume { settings.positions.get(&path).copied() } else { None };
+        mpv.load(&path, start, &listen, paused, looping);
+        Opened { path, info, listen, start }
+    }
+}
+
+/// A recording the mouse rests on. It's loaded already and repeats its first moment, muted, behind
+/// the start screen: a click only has to show it. It isn't just paused, because an idle graphics
+/// card only wakes up once a video plays, and that stalls the whole screen for 0.1 to 0.2 s.
+struct Primed {
+    opened: Opened,
+    loaded: bool,
+    /// mpv has drawn its first picture.
+    ready: bool,
+}
+
+/// Tracks for a newly opened video: what was chosen last time for recordings with the same
+/// tracks, or else a sensible default.
+fn pick_audio(settings: &mut Settings, info: &MediaInfo) {
+    let a = &mut settings.adv;
+    if a.acodec == "none" {
+        a.acodec = Adv::default().acodec;
+    }
+    match settings.audio_picks.get(&audio_layout(&info.audio)) {
+        Some(p) => (a.tracks, a.mix, a.vols) = (p.tracks.clone(), p.mix, p.vols.clone()),
+        None => (a.tracks, a.mix, a.vols) = (export::default_tracks(&info.audio), true, Vec::new()),
+    }
+}
+
+/// The window's way between two places, while something about its shape changes.
+struct Room {
+    before: util::WinRect,
+    after: util::WinRect,
+    /// Where it was last put.
+    at: util::WinRect,
+}
+
+impl Room {
+    fn at(&self, e: f32) -> util::WinRect {
+        let f = |a: i32, b: i32| lerp(a as f32, b as f32, e).round() as i32;
+        let (a, b) = (self.before, self.after);
+        (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2), f(a.3, b.3))
+    }
+}
+
+/// The start screen stays up this long while the first picture of a video isn't there yet.
+const HOLD: Duration = Duration::from_millis(350);
+/// A file that takes longer than this to open gets moving dots.
+const SLOW: Duration = Duration::from_millis(600);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsTab {
@@ -137,6 +215,8 @@ pub struct OpenMenu {
 
 pub struct JobView {
     pub id: u64,
+    /// Dismissed, and fading.
+    pub gone: Option<Instant>,
     pub name: String,
     pub label: String,
     pub thumb: Option<String>,
@@ -157,8 +237,16 @@ pub enum Updater {
 pub struct Toast {
     pub text: SharedString,
     pub error: bool,
-    pub at: Instant,
+    pub from: Instant,
+    pub until: Instant,
 }
+
+/// How long toasts and the like take to fade away.
+pub const FADE: Duration = Duration::from_millis(160);
+/// How long the text in the corner ("Volume 80%") stays before it fades.
+pub const OSD: Duration = Duration::from_millis(1300);
+/// How long the play / pause sign in the middle takes to appear and vanish.
+pub const FLASH: Duration = Duration::from_millis(480);
 
 /// What a measurement of the footage depends on.
 #[derive(Clone, PartialEq)]
@@ -196,15 +284,14 @@ pub struct Clipdat {
     pub paused: bool,
     pub volume: f64,
     pub muted: bool,
-    resume_at: Option<f64>,
     prev_t: f64,
     scrubbing: bool,
 
     // clip
     pub clip_on: bool,
     /// Eased 0..1 progress of the clip dock and export sheet (see `anim.rs`).
-    pub clip_tw: super::anim::Tween,
-    pub sheet_tw: super::anim::Tween,
+    pub clip_tw: Tween,
+    pub sheet_tw: Tween,
     pub clip_e: f32,
     pub sheet_e: f32,
     pub sheet_open: bool,
@@ -225,6 +312,8 @@ pub struct Clipdat {
     need_task: Option<(Footage, Task<()>)>,
     /// Visible part of the timeline (start, length) in seconds. No length = everything.
     tl_view: (f64, f64),
+    /// The same, gliding after it.
+    tl_glide: (Glide, Glide),
     /// Clip the last seconds of the recording as soon as it has loaded.
     clip_after_load: Option<f64>,
     /// How many waveforms the dock shows, and its height with them.
@@ -232,7 +321,10 @@ pub struct Clipdat {
     pub dock_h: f32,
     /// Whether the window made room for clip mode, and its place before and after.
     made_room: bool,
-    grown: Option<(util::WinRect, util::WinRect)>,
+    room: Option<Room>,
+    /// The window on its way to the shape of a new video.
+    shaping: Option<(Room, Glide)>,
+    started: Instant,
     /// The crop mpv is showing.
     cropped: String,
 
@@ -262,20 +354,43 @@ pub struct Clipdat {
     /// "Reset" was clicked once.
     pub reset_armed: bool,
     pub menu: Option<OpenMenu>,
-    menu_closed: Option<(&'static str, Instant)>,
+    /// The last menu, while it fades.
+    pub menu_out: Option<(OpenMenu, Instant)>,
+    /// The settings and the start screen coming and going.
+    pub settings_tw: Tween,
+    pub settings_e: f32,
+    home_tw: Tween,
+    pub home_e: f32,
+    /// The start screen waits for the first picture of the video that was picked on it.
+    held: bool,
+    pub opened_at: Instant,
+    /// The current video has put its first picture on screen.
+    pub shown: bool,
+    /// The last video's picture stays up until the next one has its own.
+    pub swapping: bool,
+    primed: Option<Primed>,
+    /// The recording under the mouse, and the wait before it loads.
+    prime_task: Option<(String, Task<()>)>,
+    /// Back on the start screen: stop the video once it's out of sight.
+    stopping: bool,
+    /// Everything else that moves.
+    pub glides: RefCell<Glides>,
+    pub scrolls: RefCell<HashMap<gpui::ElementId, super::widgets::Scroll>>,
+    /// Where the thumbnail above the seek bar was last.
+    pub preview_x: f32,    menu_closed: Option<(&'static str, Instant)>,
     pub drag: Option<Drag>,
     undo: Option<Undo>,
     /// Eased feedback while dragging the seek or volume bar, which of them, and where it started.
-    pub drag_tw: super::anim::Tween,
+    pub drag_tw: Tween,
     pub drag_e: f32,
     pub drag_volume: bool,
     pub drag_from: f64,
     /// Fades the controls out when idle.
-    pub idle_tw: super::anim::Tween,
+    pub idle_tw: Tween,
     pub idle_e: f32,
     pub hover_seek: Option<f32>,
     pub hover_tl: Option<f32>,
-    pub probes: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+    pub probes: Rc<RefCell<HashMap<gpui::ElementId, Bounds<Pixels>>>>,
     pub osd: Option<(SharedString, Instant)>,
     pub flash: Option<(&'static str, Instant)>,
     pub toasts: Vec<Toast>,
@@ -292,7 +407,17 @@ pub struct Clipdat {
     /// Set when we post a window-move; GPUI echoes it back as one more mouse-down, which we skip.
     win_drag: bool,
     pending_click: Option<Task<()>>,
-    last_margins: [f32; 3],
+    last_inset: util::Inset,
+    /// Set while mpv tells the time only once a second: the time at that moment.
+    loose_time: Option<(f64, Instant)>,
+    clock_drawn: (i64, i64),
+    pub scrolled_at: Instant,
+    /// The live layer draws the clock and the previews, see `live.rs`.
+    pub layered: bool,
+    pub live: Option<gpui::EntityId>,
+    tick_task: Option<(Instant, Task<()>)>,
+    /// Those of the last two frames.
+    insets: [util::Inset; 2],
     /// What mpv is currently playing (see `sync_audio`).
     listening: Listen,
     /// `settings.adv.extra` was changed by a preset or reset: refresh its text field.
@@ -303,6 +428,8 @@ pub struct Clipdat {
     fit_pending: bool,
     /// mpv has reported "file-loaded" for the current file.
     file_loaded: bool,
+    /// ffprobe couldn't read it.
+    unreadable: bool,
     pub cmd_copied: Option<Instant>,
 }
 
@@ -310,26 +437,30 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Deferred to a foreground task: moving the window synchronously inside a handler would re-enter
+/// GPUI while the app is borrowed.
+fn move_window(hwnd: isize, to: util::WinRect, cx: &mut Context<Clipdat>) {
+    cx.spawn(async move |_, _| util::set_window_rect(hwnd, to)).detach();
+}
+
 static JOBS: std::sync::LazyLock<Jobs> = std::sync::LazyLock::new(Jobs::default);
 
 impl Clipdat {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
         hwnd: isize,
         tx: smol::channel::Sender<Event>,
         rx: smol::channel::Receiver<Event>,
-        file: Option<String>,
+        settings: Settings,
+        mpv: anyhow::Result<Arc<Mpv>>,
+        opened: Option<Opened>,
     ) -> Self {
-        let settings = Settings::load();
         let hero_secs = if [15.0, 60.0].contains(&settings.clip_secs) { settings.clip_secs } else { 30.0 };
-        let mut startup_error = None;
-        let mpv = match backend::rt().block_on(Mpv::start(tx.clone(), hwnd)) {
-            Ok(m) => Some(m),
-            Err(e) => {
-                startup_error = Some(format!("The video engine failed to start: {e}"));
-                None
-            }
+        let (mpv, startup_error) = match mpv {
+            Ok(m) => (Some(m), None),
+            Err(e) => (None, Some(e.to_string())),
         };
 
         let mk = |window: &mut Window, cx: &mut Context<Self>, placeholder: &str, value: &str| {
@@ -415,12 +546,11 @@ impl Clipdat {
             duration: 0.0,
             paused: true,
             muted: false,
-            resume_at: None,
             prev_t: 0.0,
             scrubbing: false,
             clip_on: false,
-            clip_tw: super::anim::Tween::new(260),
-            sheet_tw: super::anim::Tween::new(160),
+            clip_tw: Tween::gentle(300),
+            sheet_tw: Tween::new(160),
             clip_e: 0.0,
             sheet_e: 0.0,
             sheet_open: false,
@@ -433,11 +563,14 @@ impl Clipdat {
             need: None,
             need_task: None,
             tl_view: (0.0, 0.0),
+            tl_glide: (Glide::new(0.0, 180), Glide::new(0.0, 180)),
             clip_after_load: None,
             lanes: 0,
             dock_h: DOCK_H,
             made_room: false,
-            grown: None,
+            room: None,
+            shaping: None,
+            started: Instant::now(),
             cropped: String::new(),
             recents: Vec::new(),
             recents_loading: false,
@@ -456,14 +589,29 @@ impl Clipdat {
             cache_size: None,
             reset_armed: false,
             menu: None,
+            menu_out: None,
+            settings_tw: Tween::new(190),
+            settings_e: 0.0,
+            home_tw: Tween::new(180),
+            home_e: 0.0,
+            held: false,
+            opened_at: Instant::now(),
+            shown: false,
+            swapping: false,
+            primed: None,
+            prime_task: None,
+            stopping: false,
+            glides: RefCell::default(),
+            scrolls: RefCell::default(),
+            preview_x: 0.0,
             menu_closed: None,
             drag: None,
             undo: None,
-            drag_tw: super::anim::Tween::new(140),
+            drag_tw: Tween::new(140),
             drag_e: 0.0,
             drag_volume: false,
             drag_from: 0.0,
-            idle_tw: super::anim::Tween::new(220),
+            idle_tw: Tween::new(220),
             idle_e: 0.0,
             hover_seek: None,
             hover_tl: None,
@@ -482,20 +630,30 @@ impl Clipdat {
             press: None,
             win_drag: false,
             pending_click: None,
-            last_margins: [0.0; 3],
+            last_inset: (0, 0, 0),
+            loose_time: None,
+            clock_drawn: (0, 0),
+            scrolled_at: Instant::now(),
+            layered: false,
+            live: None,
+            tick_task: None,
+            insets: [(0, 0, 0); 2],
             listening: Listen::Auto,
             extra_stale: false,
             video_dsize: (0.0, 0.0),
             fit_pending: false,
             file_loaded: false,
+            unreadable: false,
             cmd_copied: None,
         };
 
         if let Some(e) = startup_error {
-            this.toasts.push(Toast { text: e.into(), error: true, at: Instant::now() + Duration::from_secs(3600) });
+            this.engine_failed(&e);
         }
-        this.mpv_set("volume", json!(this.volume));
-        this.apply_settings();
+        // mpv started with its part of the settings.
+        if this.settings.on_top {
+            util::keep_on_top(hwnd, true);
+        }
 
         // Backend events → UI.
         cx.spawn_in(window, async move |this, cx| {
@@ -503,15 +661,6 @@ impl Clipdat {
                 if this.update_in(cx, |this, window, cx| this.on_event(ev, window, cx)).is_err() {
                     break;
                 }
-            }
-        })
-        .detach();
-
-        // Housekeeping tick: auto-hide, OSD/toast expiry.
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(150)).await;
-            if this.update(cx, |this, cx| this.tick(cx)).is_err() {
-                break;
             }
         })
         .detach();
@@ -526,8 +675,8 @@ impl Clipdat {
         .detach();
 
         this.check_daily(cx);
-        match file {
-            Some(f) => this.open_file(f, window, cx),
+        match opened {
+            Some(o) => this.show_file(o, window, cx),
             None => this.load_recents(cx),
         }
         this
@@ -555,6 +704,8 @@ impl Clipdat {
     pub fn open_settings(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.settings_open = true;
         self.settings_tab = tab;
+        // Each section starts at its top.
+        self.scrolls.borrow_mut().remove(&("pane", tab as usize).into());
         self.reset_armed = false;
         if tab == SettingsTab::Files {
             self.measure_cache(false, cx);
@@ -597,7 +748,7 @@ impl Clipdat {
         (self.mode, self.mb, self.codec) = (self.settings.default_mode, self.settings.default_limit, self.settings.default_codec);
         self.merge = true;
         if let Some(i) = self.info.take() {
-            self.pick_audio(&i);
+            pick_audio(&mut self.settings, &i);
             self.info = Some(i);
         }
         self.extra_stale = true;
@@ -630,9 +781,17 @@ impl Clipdat {
     }
 
     pub fn toast(&mut self, text: impl Into<SharedString>, error: bool) {
-        self.toasts.push(Toast { text: text.into(), error, at: Instant::now() });
+        let now = Instant::now();
+        self.toasts.push(Toast { text: text.into(), error, from: now, until: now + Duration::from_millis(if error { 6000 } else { 2500 }) });
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
+        }
+    }
+
+    fn engine_failed(&mut self, e: &str) {
+        self.toast(format!("The video engine failed to start: {e}"), true);
+        if let Some(t) = self.toasts.last_mut() {
+            t.until += Duration::from_secs(3600);
         }
     }
 
@@ -640,40 +799,189 @@ impl Clipdat {
         self.last_activity = Instant::now();
         if self.idle {
             self.idle = false;
+            self.follow_time(true);
             cx.notify();
         }
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        let mut dirty = false;
-        let idle = self.settings.auto_hide_ms > 0
+    /// While the controls are hidden mpv only tells the time once a second.
+    fn follow_time(&mut self, closely: bool) {
+        if let Some(m) = self.mpv.as_ref().filter(|_| closely != self.loose_time.is_none()) {
+            m.follow_time(closely);
+            self.catch_up();
+            self.loose_time = (!closely).then(|| (self.time, Instant::now()));
+        }
+    }
+
+    /// Works out what time it is while mpv doesn't tell exactly.
+    fn catch_up(&mut self) {
+        if let Some((t, at)) = self.loose_time {
+            let t = if self.paused { t } else { t + at.elapsed().as_secs_f64() };
+            self.time = if self.duration > 0.0 { t.min(self.duration) } else { t };
+        }
+    }
+
+    /// The time was `text` ("00:01:23") at some point in the last moments.
+    fn loose_time(&mut self, text: &str) {
+        let Some(t) = text.split(':').try_fold(0.0, |n, p| Some(n * 60.0 + p.parse::<f64>().ok()?)) else { return };
+        self.catch_up();
+        // It repeats or jumped. Otherwise what was worked out is closer than whole seconds.
+        if !(t - 0.5..t + 1.5).contains(&self.time) {
+            self.time = t;
+        }
+        self.loose_time = Some((self.time, Instant::now()));
+        self.prev_t = self.time;
+    }
+
+    /// Draws the live layer again, or everything if that has its part of it.
+    pub fn notify_live(&self, cx: &mut Context<Self>) {
+        match self.live.filter(|_| self.layered) {
+            Some(live) => {
+                let app: &mut gpui::App = cx;
+                app.notify(live);
+            }
+            None => cx.notify(),
+        }
+    }
+
+    /// Whether the clock and the previews can lie on top of the rest: nothing covers them, and
+    /// what they belong to isn't moving.
+    pub fn sync_layered(&mut self) {
+        let still = if self.clip_on { self.clip_e >= 1.0 } else { self.clip_e <= 0.0 && self.idle_e <= 0.0 };
+        self.layered = still
+            && self.live.is_some()
+            && self.path.is_some()
+            && self.home_e <= 0.0
+            && !(self.settings_open || self.settings_e > 0.0)
+            && !(self.sheet_open || self.sheet_e > 0.0)
+            && self.menu.is_none()
+            && self.menu_out.is_none()
+            && self.drag.is_none()
+            && self.drag_e <= 0.0
+            && !self.dropping;
+    }
+
+    /// What of the time can be seen: it's only drawn again when that changes. The first part is
+    /// what the place of other things depends on.
+    fn clock(&self) -> (i64, i64) {
+        if self.path.is_none() || (self.idle && self.idle_e >= 1.0) {
+            (0, 0)
+        } else if self.clip_e > 0.0 || self.clip_on || self.drag.is_some() {
+            // The line in the timeline to a third of a pixel, and hundredths of a second. Those are
+            // a blur while it plays: 25 of them a second look the same as all.
+            let wide = self.probe("timeline").map_or(0.0, |b| f32::from(b.size.width) as f64);
+            let x = ((self.time - self.tl_view().0) / self.tl_view().1 * wide * 3.0) as i32 as i64;
+            let t = if self.paused { (self.time * 1000.0) as i64 } else { -1 - (self.time * 25.0) as i64 };
+            (crate::fmt::long(self.time).len() as i64, t << 24 ^ x)
+        } else {
+            let wide = self.probe("seek").map_or(0.0, |b| f32::from(b.size.width) as f64);
+            let x = self.time / self.duration.max(0.001) * wide * 3.0;
+            (crate::fmt::short(self.time).len() as i64, (self.time as i64) << 32 | x as i64)
+        }
+    }
+
+    /// When the controls hide by themselves, if nothing happens until then.
+    fn hides_at(&self) -> Option<Instant> {
+        let may = self.settings.auto_hide_ms > 0
             && self.path.is_some()
             && !self.paused
             && !self.clip_on
             && !self.settings_open
             && !self.over_controls
             && self.drag.is_none()
-            && self.menu.is_none()
-            && self.last_activity.elapsed() > Duration::from_millis(self.settings.auto_hide_ms);
-        if idle != self.idle {
-            self.idle = idle;
+            && self.menu.is_none();
+        may.then(|| self.last_activity + Duration::from_millis(self.settings.auto_hide_ms))
+    }
+
+    /// Shows the controls again when something other than the mouse or a key calls for them: the
+    /// video ended, or another one opened.
+    pub fn unhide(&mut self) {
+        if self.idle && self.hides_at().is_none_or(|t| t > Instant::now()) {
+            self.idle = false;
+            self.follow_time(true);
+        }
+    }
+
+    /// Sets the timer for whatever ends by itself next. Runs after every draw, as all of it shows.
+    pub fn arm_tick(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        let mut at = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));
+        if !self.idle {
+            self.hides_at().into_iter().for_each(&mut at);
+        }
+        if let Some((_, t)) = &self.osd {
+            at(if t.elapsed() < OSD { *t + OSD } else { *t + OSD + FADE });
+        }
+        if let Some((_, t)) = &self.flash {
+            at(*t + FLASH);
+        }
+        for t in &self.toasts {
+            at(if now + FADE < t.until { t.until - FADE } else { t.until });
+        }
+        if let Some(t) = self.cmd_copied {
+            at(t + Duration::from_millis(1200));
+        }
+        self.jobs.iter().filter_map(|j| j.gone).for_each(|t| at(t + FADE));
+        // Once it's slow, the dots keep the window drawing.
+        if self.path.is_some() && !self.shown && !self.unreadable && self.opened_at + SLOW > now {
+            at(self.opened_at + SLOW);
+        }
+        if matches!(self.updater, Updater::Downloading(..)) {
+            at(now + Duration::from_millis(150));
+        }
+        let Some(next) = next.map(|t| t.max(now) + Duration::from_millis(5)) else {
+            self.tick_task = None;
+            return;
+        };
+        // One that comes a little early just looks again.
+        if self.tick_task.as_ref().is_some_and(|(t, _)| *t <= next) {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(next - now).await;
+            let _ = this.update(cx, |this, cx| {
+                // Not dropped here: this is that task.
+                if let Some((_, task)) = this.tick_task.take() {
+                    task.detach();
+                }
+                this.tick(cx);
+                this.arm_tick(cx);
+            });
+        });
+        self.tick_task = Some((next, task));
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let mut dirty = false;
+        if !self.idle && self.hides_at().is_some_and(|t| t <= Instant::now()) {
+            self.idle = true;
+            self.follow_time(false);
             dirty = true;
         }
-        if self.osd.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_millis(1300)) {
-            self.osd = None;
-            dirty = true;
+        // Drawn again when they start to fade, which keeps itself going, and when they are gone.
+        if let Some((_, t)) = &self.osd {
+            dirty |= t.elapsed() >= OSD;
+            if t.elapsed() >= OSD + FADE {
+                self.osd = None;
+            }
         }
-        if self.flash.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_millis(450)) {
+        if self.flash.as_ref().is_some_and(|(_, t)| t.elapsed() >= FLASH) {
             self.flash = None;
             dirty = true;
         }
-        let before = self.toasts.len();
-        self.toasts.retain(|t| t.at.elapsed() < Duration::from_millis(if t.error { 6000 } else { 2500 }));
-        dirty |= before != self.toasts.len();
+        let now = Instant::now();
+        dirty |= self.toasts.iter().any(|t| now + FADE >= t.until);
+        self.toasts.retain(|t| now < t.until);
         if self.cmd_copied.is_some_and(|t| t.elapsed() > Duration::from_millis(1200)) {
             self.cmd_copied = None;
             dirty = true;
         }
+        let before = self.jobs.len();
+        self.jobs.retain(|j| j.gone.is_none_or(|t| t.elapsed() < FADE));
+        dirty |= before != self.jobs.len();
+        // A slow file: show that something is happening.
+        dirty |= self.is_slow();
         if let Updater::Downloading(_, p) = &self.updater {
             let p = p.load(Relaxed);
             dirty |= p != self.update_shown;
@@ -691,13 +999,27 @@ impl Clipdat {
             Event::Prop(name, data) => {
                 match name.as_str() {
                     "time-pos" => {
-                        if let Some(t) = data.as_f64() {
-                            if !self.scrubbing {
-                                self.time = t;
-                                self.loop_segment();
-                                self.follow_playhead();
+                        if let Some(text) = data.as_str() {
+                            return self.loose_time(text);
+                        }
+                        if let Some(t) = data.as_f64().filter(|_| !self.scrubbing && self.loose_time.is_none()) {
+                            self.time = t;
+                            self.loop_segment();
+                            let view = self.tl_target();
+                            self.follow_playhead();
+                            if self.tl_target() != view {
+                                cx.notify();
                             }
                         }
+                        let clock = self.clock();
+                        // Longer digits (10:00) move what's next to them.
+                        if clock.0 != self.clock_drawn.0 {
+                            cx.notify();
+                        } else if clock != self.clock_drawn {
+                            self.notify_live(cx);
+                        }
+                        self.clock_drawn = clock;
+                        return;
                     }
                     "duration" => {
                         if let Some(d) = data.as_f64() {
@@ -705,6 +1027,7 @@ impl Clipdat {
                             self.clip_if_asked();
                         }
                     }
+                    "pause" | "mute" if self.path.is_none() => return,
                     "pause" => self.paused = data.as_bool().unwrap_or(true),
                     "volume" => {
                         if let Some(v) = data.as_f64() {
@@ -712,6 +1035,7 @@ impl Clipdat {
                         }
                     }
                     "mute" => self.muted = data.as_bool().unwrap_or(false),
+                    "video-out-params" if self.path.is_none() => return,
                     "video-out-params" => {
                         // Display size after aspect correction. gpu-next rotates in the renderer,
                         // so dw/dh are still unrotated here; swap them for 90/270 degree video.
@@ -729,16 +1053,30 @@ impl Clipdat {
                 }
                 cx.notify();
             }
+            // Not open yet: none of this is about what the window shows.
+            Event::Mpv(v) if self.primed.is_some() && matches!(v["event"].as_str(), Some("start-file" | "file-loaded" | "playback-restart")) => {
+                if let Some(p) = &mut self.primed {
+                    match v["event"].as_str() {
+                        Some("start-file") => (p.loaded, p.ready) = (false, false),
+                        Some("file-loaded") => p.loaded = true,
+                        _ => p.ready = p.loaded,
+                    }
+                }
+            }
             Event::Mpv(v) => match v["event"].as_str() {
                 Some("file-loaded") => {
                     self.file_loaded = true;
                     self.clip_if_asked();
-                    if let Some(t) = self.resume_at.take() {
-                        self.time = t;
-                        self.mpv_cmd(vec![json!("seek"), json!(t), json!("absolute+exact")]);
-                        self.toast(format!("Resumed at {}", crate::fmt::short(t)), false);
-                        cx.notify();
-                    }
+                    cx.notify();
+                }
+                // Also sent after seeking.
+                Some("playback-restart") if self.file_loaded && !self.shown => {
+                    (self.shown, self.swapping) = (true, false);
+                    cx.notify();
+                }
+                Some("mpv-failed") => {
+                    self.engine_failed(v["error"].as_str().unwrap_or_default());
+                    cx.notify();
                 }
                 Some("mpv-exited") => {
                     self.toast("The video engine stopped. Restart Clipdat.", true);
@@ -898,17 +1236,98 @@ impl Clipdat {
 
     pub fn open_file(&mut self, p: String, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_position();
+        let Some(m) = self.mpv.clone() else { return };
+        if !self.cropped.is_empty() {
+            self.mpv_set("video-crop", json!(""));
+            self.cropped.clear();
+        }
+        // Opened on the start screen: that stays until there's a picture to show.
+        self.held = self.home_e > 0.5;
+        self.prime_task = None;
+        match self.primed.take().filter(|f| f.opened.path == p) {
+            Some(f) => {
+                m.stop_looping();
+                self.mpv_set("mute", json!(self.muted));
+                self.show_file(f.opened, window, cx);
+                (self.file_loaded, self.shown) = (f.loaded, f.ready);
+                self.mpv_set("pause", json!(!self.settings.autoplay));
+            }
+            None => {
+                self.mpv_set("mute", json!(self.muted));
+                let o = Opened::play(&m, &mut self.settings, p);
+                self.show_file(o, window, cx);
+            }
+        }
+        // mpv only tells when it changes, and that may have been before the click.
+        self.paused = !self.settings.autoplay;
+    }
+
+    /// The mouse came to rest on a recording of the start screen, or left it.
+    pub fn prime(&mut self, path: &str, on: bool, cx: &mut Context<Self>) {
+        if !on {
+            // It may be on another one already.
+            self.prime_task.take_if(|(p, _)| p == path);
+            if self.primed.as_ref().is_some_and(|p| p.opened.path == path) {
+                self.primed = None;
+                self.mpv_cmd(vec![json!("stop")]);
+                self.mpv_set("mute", json!(self.muted));
+            }
+            return;
+        }
+        let path = path.to_string();
+        let wait = cx.spawn({
+            let path = path.clone();
+            async move |this, cx| {
+            // Not for those it only passes over, nor those that scroll past under it.
+            loop {
+                cx.background_executor().timer(Duration::from_millis(60)).await;
+                if !this.update(cx, |this, _| this.scrolled_at.elapsed() < Duration::from_millis(250)).unwrap_or(false) {
+                    break;
+                }
+            }
+            let primed = this.update(cx, |this, _| {
+                let Some(m) = this.mpv.clone() else { return false };
+                // Only what ffprobe has read: the sound to play has to be known.
+                let known = media::known(&backend::settings::cache_dir(), &path).is_some();
+                let ok = this.path.is_none() && !this.stopping && known && Path::new(&path).is_file();
+                if ok {
+                    this.mpv_set("mute", json!(true));
+                    let opened = Opened::load(&m, &mut this.settings, path, false, true);
+                    this.primed = Some(Primed { opened, loaded: false, ready: false });
+                }
+                ok
+            });
+            // The mouse was just left there.
+            if primed.unwrap_or(false) {
+                cx.background_executor().timer(Duration::from_secs(6)).await;
+                let _ = this.update(cx, |this, _| {
+                    if this.primed.is_some() {
+                        this.mpv_set("pause", json!(true));
+                    }
+                });
+            }
+        }});
+        self.prime_task = Some((path, wait));
+    }
+
+    /// Sets everything up for the video mpv is opening.
+    fn show_file(&mut self, o: Opened, window: &mut Window, cx: &mut Context<Self>) {
+        let p = o.path;
+        (self.opened_at, self.last_activity) = (Instant::now(), Instant::now());
+        self.swapping = (self.shown || self.swapping) && self.home_e <= 0.0;
+        (self.shown, self.stopping, self.unreadable) = (false, false, false);
+        self.listening = o.listen;
         self.path = Some(p.clone());
         self.label = crate::fmt::recording(&p, std::fs::metadata(&p).and_then(|m| m.modified()).ok());
         self.clip_after_load = None;
-        self.info = None;
+        self.info = o.info;
         self.waves.clear();
         self.waves_task = None;
         self.keyframes.clear();
         self.keys_task = None;
         self.thumbs.clear();
-        self.time = 0.0;
-        self.duration = 0.0;
+        self.time = o.start.unwrap_or(0.0);
+        self.duration = self.info.as_ref().map_or(0.0, |i| i.duration);
         self.clip_on = false;
         self.sheet_open = false;
         self.segs.clear();
@@ -919,27 +1338,31 @@ impl Clipdat {
         self.settings.adv.crop = self.settings.shape.clone();
         self.merge = self.settings.segments != SegmentsPref::Separate;
         self.name_input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.video_dsize = (0.0, 0.0);
+        self.video_dsize = self.info.as_ref().map_or((0.0, 0.0), |i| (i.aspect, 1.0));
         self.fit_pending = true;
         self.file_loaded = false;
         self.tl_view = (0.0, 0.0);
         self.wish = Wish::default();
         (self.need, self.need_task) = (None, None);
         self.remember_folder(&p);
-        // A graph naming tracks the next file doesn't have would stop it from loading.
-        self.listen_to(Listen::Auto);
-        self.prev_t = 0.0;
-        self.resume_at = if self.settings.resume { self.settings.positions.get(&p).copied() } else { None };
+        self.prev_t = self.time;
+        if let Some(t) = o.start {
+            self.toast(format!("Resumed at {}", crate::fmt::short(t)), false);
+        }
         window.set_window_title(&format!("{} — Clipdat", crate::fmt::basename(&p)));
-        self.mpv_cmd(vec![json!("loadfile"), json!(p)]);
-        self.mpv_set("pause", json!(!self.settings.autoplay));
 
         let path = p.clone();
+        let known = self.info.clone();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let pp = path.clone();
-            let info = backend::run(async move { media::probe(&pp).await }).await;
+            let first_time = known.is_none();
+            let info = match known {
+                Some(i) => Ok(i),
+                None => backend::run(async move { media::probe_once(&backend::settings::cache_dir(), &pp).await }).await,
+            };
             let Ok(info) = info else {
                 let _ = this.update(cx, |this, cx| {
+                    this.unreadable = true;
                     this.toast(format!("Couldn't read {}", crate::fmt::basename(&path)), true);
                     cx.notify();
                 });
@@ -953,12 +1376,14 @@ impl Clipdat {
                     if this.path.as_deref() != Some(&path) {
                         return false;
                     }
-                    if this.duration == 0.0 {
-                        this.duration = info.duration;
+                    if first_time {
+                        if this.duration == 0.0 {
+                            this.duration = info.duration;
+                        }
+                        pick_audio(&mut this.settings, &info);
+                        this.info = Some(info);
+                        cx.notify();
                     }
-                    this.pick_audio(&info);
-                    this.info = Some(info);
-                    cx.notify();
                     true
                 })
                 .unwrap_or(false);
@@ -984,6 +1409,8 @@ impl Clipdat {
     pub fn open_and_clip(&mut self, p: String, secs: f64, window: &mut Window, cx: &mut Context<Self>) {
         self.open_file(p, window, cx);
         self.clip_after_load = Some(secs);
+        // It may have loaded while the mouse was on it.
+        self.clip_if_asked();
     }
 
     fn clip_if_asked(&mut self) {
@@ -1003,13 +1430,13 @@ impl Clipdat {
         self.clip_after_load = None;
         (self.need, self.need_task) = (None, None);
         self.path = None;
-        self.info = None;
         self.clip_on = false;
         self.sheet_open = false;
         self.segs.clear();
         self.file_loaded = false;
-        self.listen_to(Listen::Auto);
-        self.mpv_cmd(vec![json!("stop")]);
+        // It's on screen until the start screen covers it.
+        self.mpv_set("pause", json!(true));
+        self.stopping = true;
         window.set_window_title("Clipdat");
         self.load_recents(cx);
         cx.notify();
@@ -1061,16 +1488,24 @@ impl Clipdat {
         }));
     }
 
-    /// Tracks for a newly opened video: what was chosen last time for recordings with the same
-    /// tracks, or else a sensible default.
-    fn pick_audio(&mut self, info: &MediaInfo) {
-        let a = &mut self.settings.adv;
-        if a.acodec == "none" {
-            a.acodec = Adv::default().acodec;
+    /// The video is taking its time to open.
+    pub fn is_slow(&self) -> bool {
+        let t = self.opened_at.elapsed();
+        self.path.is_some() && !self.shown && !self.unreadable && t >= SLOW && t < Duration::from_secs(30)
+    }
+
+    /// Moves between the start screen and the player. Runs at the top of `render`.
+    pub fn sync_home(&mut self) {
+        if self.held {
+            self.held = !self.shown && self.opened_at.elapsed() < HOLD;
+            self.glides.borrow_mut().keep_going();
         }
-        match self.settings.audio_picks.get(&audio_layout(&info.audio)) {
-            Some(p) => (a.tracks, a.mix, a.vols) = (p.tracks.clone(), p.mix, p.vols.clone()),
-            None => (a.tracks, a.mix, a.vols) = (export::default_tracks(&info.audio), true, Vec::new()),
+        self.home_e = self.home_tw.follow(self.path.is_none() || self.held);
+        if self.home_tw.animating() {
+            self.glides.borrow_mut().keep_going();
+        } else if std::mem::take(&mut self.stopping) {
+            self.info = None;
+            self.mpv_cmd(vec![json!("stop")]);
         }
     }
 
@@ -1106,12 +1541,34 @@ impl Clipdat {
         let hwnd = self.hwnd;
         let s = window.scale_factor();
         let min = ((MIN_WINDOW.0 * s).ceil() as i32, (MIN_WINDOW.1 * s).ceil() as i32);
-        // Deferred to a foreground task: resizing synchronously inside this handler would
-        // re-enter GPUI while the app is borrowed.
-        cx.spawn(async move |_, _| util::fit_window_to_aspect(hwnd, w / h, min)).detach();
+        let Some((before, after)) = util::fit_to_aspect(hwnd, w / h, min) else { return };
+        // A window that has only just opened takes the shape at once, or it would seem to wobble.
+        if self.started.elapsed() < Duration::from_millis(700) {
+            return move_window(hwnd, after, cx);
+        }
+        let mut glide = Glide::new(0.0, 240);
+        glide.follow(1.0);
+        self.shaping = Some((Room { before, after, at: before }, glide));
+        cx.notify();
+    }
+
+    fn sync_shape(&mut self, cx: &mut Context<Self>) {
+        let Some((room, glide)) = &mut self.shaping else { return };
+        let to = room.at(glide.follow(1.0));
+        if to != room.at {
+            room.at = to;
+            move_window(self.hwnd, to, cx);
+        }
+        if glide.animating() {
+            self.glides.borrow_mut().keep_going();
+        } else {
+            self.shaping = None;
+            cx.notify();
+        }
     }
 
     fn remember_position(&mut self) {
+        self.catch_up();
         if !self.settings.resume {
             // Drop positions saved while resume was on, so they can't resurface later.
             if !self.settings.positions.is_empty() {
@@ -1188,6 +1645,11 @@ impl Clipdat {
         self.prev_t = self.time;
     }
 
+    /// Clip mode slides in once it's known how much room it needs.
+    pub fn clip_ready(&self) -> bool {
+        self.clip_on && self.shaping.is_none() && (self.info.is_some() || self.unreadable)
+    }
+
     /// Decides what fits in the dock: waveforms only while they leave the video enough room.
     pub fn layout_dock(&mut self, window: &Window) {
         let n = self.audio_track_count().min(6);
@@ -1197,30 +1659,56 @@ impl Clipdat {
         (self.lanes, self.dock_h) = if fits { (n, full) } else { (0, DOCK_H) };
     }
 
-    /// Makes the window taller for clip mode and puts it back afterwards, so the video keeps its size.
+    /// Makes the window taller for clip mode and puts it back afterwards, so the video keeps its
+    /// size. It grows together with the dock sliding in.
     pub fn sync_room(&mut self, window: &Window, cx: &mut Context<Self>) {
-        // The number of tracks decides how much, so wait until that's known.
-        if self.clip_on == self.made_room || (self.clip_on && self.info.is_none()) {
-            return;
+        self.sync_shape(cx);
+        let on = self.clip_ready();
+        let free = !window.is_fullscreen() && !window.is_maximized();
+        if on != self.made_room {
+            self.made_room = on;
+            if on {
+                if self.room.is_none() && free {
+                    let lanes = self.audio_track_count().min(6) as f32 * LANE_H + LANES_GAP;
+                    // In a wide window the video already had bars below the title, so this is enough.
+                    let by = ((DOCK_H + lanes + GAP) * SCALE * window.scale_factor()) as i32;
+                    self.room = util::taller(self.hwnd, by).map(|(before, after)| Room { before, after, at: before });
+                }
+            } else if self.clip_e > 0.99 {
+                // Resized since: it stays like that. Moved: it shrinks where it is now.
+                self.room = self.room.take().zip(util::window_rect(self.hwnd)).filter(|(r, now)| free && (now.2, now.3) == (r.at.2, r.at.3)).map(|(r, now)| {
+                    let (x, y) = (now.0 - r.at.0, now.1 - r.at.1);
+                    let moved = |w: util::WinRect| (w.0 + x, w.1 + y, w.2, w.3);
+                    Room { before: moved(r.before), after: moved(r.after), at: now }
+                });
+            }
         }
-        self.made_room = self.clip_on;
-        let hwnd = self.hwnd;
-        if self.clip_on {
-            if window.is_fullscreen() || window.is_maximized() {
-                return;
+        let mut window_to = None;
+        if let Some(r) = &mut self.room {
+            let to = r.at(self.clip_e);
+            if to != r.at {
+                r.at = to;
+                window_to = Some(to);
             }
-            let lanes = self.audio_track_count().min(6) as f32 * LANE_H + LANES_GAP;
-            // In a wide window the video already had bars below the title, so this is enough.
-            let by = ((DOCK_H + lanes + GAP) * SCALE * window.scale_factor()) as i32;
-            cx.spawn(async move |this, cx| {
-                let grown = util::grow_window(hwnd, by);
-                let _ = this.update(cx, |this, _| this.grown = grown);
-            })
-            .detach();
-        } else if let Some(g) = self.grown.take() {
-            if !window.is_fullscreen() && !window.is_maximized() {
-                cx.spawn(async move |_, _| util::ungrow_window(hwnd, g)).detach();
-            }
+        }
+        if !on && self.clip_e <= 0.0 {
+            self.room = None;
+        }
+        let (x, top, bottom) = self.video_inset();
+        let p = |v: f32| (v * SCALE * window.scale_factor()).round() as i32;
+        let now = (p(x), p(top), p(bottom));
+        // The video's window moves a frame or two before the interface is drawn around it. When the
+        // window keeps its size, the desktop would show in between, so the video shrinks after it.
+        let [a, b] = self.insets;
+        self.insets = [b, now];
+        let inset = if self.room.is_some() { now } else { (now.0.min(a.0).min(b.0), now.1.min(a.1).min(b.1), now.2.min(a.2).min(b.2)) };
+        if inset != now {
+            self.glides.borrow_mut().keep_going();
+        }
+        if inset != self.last_inset || window_to.is_some() {
+            self.last_inset = inset;
+            let hwnd = self.hwnd;
+            cx.spawn(async move |_, _| util::place_video(hwnd, inset, window_to)).detach();
         }
     }
 
@@ -1229,20 +1717,6 @@ impl Clipdat {
     pub fn video_inset(&self) -> (f32, f32, f32) {
         let e = self.clip_e;
         (GAP * e, TITLEBAR_H * e, (self.dock_h + GAP + 14.0) * e)
-    }
-
-    pub fn sync_margins(&mut self, window: &Window) {
-        let size = window.viewport_size();
-        let (w, h) = (un(size.width).max(1.0), un(size.height).max(1.0));
-        let (x, top, bottom) = self.video_inset();
-        let m = [(x / w).min(0.3), (top / h).min(0.3), (bottom / h).min(0.65)];
-        if m != self.last_margins {
-            self.last_margins = m;
-            self.mpv_set("video-margin-ratio-left", json!(m[0]));
-            self.mpv_set("video-margin-ratio-right", json!(m[0]));
-            self.mpv_set("video-margin-ratio-top", json!(m[1]));
-            self.mpv_set("video-margin-ratio-bottom", json!(m[2]));
-        }
     }
 
     /// While clipping, show the video in the shape the clip will have.
@@ -1481,7 +1955,7 @@ impl Clipdat {
     /// Scrolls the timeline to the active segment if it's out of view, and plays from its start.
     pub fn show_segment(&mut self) {
         let Some(g) = self.segs.get(self.act).copied() else { return };
-        let (v0, span) = self.tl_view();
+        let (v0, span) = self.tl_target();
         if g.b < v0 || g.a > v0 + span {
             self.set_tl_view((g.a + g.b - span) / 2.0, span);
         }
@@ -1499,14 +1973,39 @@ impl Clipdat {
 
     // ---------------------------------------------------------------- timeline view
 
-    /// The visible part of the timeline: (start, length) in seconds.
+    /// The visible part of the timeline as it's drawn: (start, length) in seconds.
     pub fn tl_view(&self) -> (f64, f64) {
+        let (a, span) = (&self.tl_glide.0, &self.tl_glide.1);
+        if !a.animating() && !span.animating() {
+            return self.tl_target();
+        }
+        let d = self.duration.max(0.001);
+        let span = (span.value() as f64).clamp(0.001, d);
+        ((a.value() as f64).clamp(0.0, d - span), span)
+    }
+
+    /// The part it's gliding to.
+    fn tl_target(&self) -> (f64, f64) {
         let d = self.duration.max(0.001);
         if self.tl_view.1 <= 0.0 || self.tl_view.1 >= d { (0.0, d) } else { self.tl_view }
     }
 
+    pub fn sync_timeline(&mut self) {
+        let (a, span) = self.tl_target();
+        let g = &mut self.tl_glide;
+        if self.clip_e < 0.01 || self.drag.is_some() {
+            g.0.jump(a as f32);
+            g.1.jump(span as f32);
+        }
+        g.0.follow(a as f32);
+        g.1.follow(span as f32);
+        if g.0.animating() || g.1.animating() {
+            self.glides.borrow_mut().keep_going();
+        }
+    }
+
     pub fn tl_zoomed(&self) -> bool {
-        self.tl_view().1 < self.duration - 0.001
+        self.tl_target().1 < self.duration - 0.001
     }
 
     fn set_tl_view(&mut self, start: f64, span: f64) {
@@ -1517,8 +2016,8 @@ impl Clipdat {
 
     /// Zooms by `factor`, keeping the moment under the mouse in place (`None`: the playhead).
     pub fn zoom_timeline(&mut self, factor: f64, at: Option<Pixels>) {
-        let (v0, span) = self.tl_view();
-        let t = at.map_or(self.time.clamp(v0, v0 + span), |x| self.tl_time(x));
+        let (v0, span) = self.tl_target();
+        let t = at.map_or(self.time.clamp(v0, v0 + span), |x| v0 + self.frac("timeline", x) * span);
         let new = span * factor;
         self.set_tl_view(t - (t - v0) / span * new, new);
     }
@@ -1526,7 +2025,7 @@ impl Clipdat {
     /// The zoom as a share of what's possible: 0 shows everything, 1 the closest view.
     pub fn zoom(&self) -> f64 {
         let max = (self.duration / 4.0).ln();
-        if max <= 0.0 { 0.0 } else { ((self.duration / self.tl_view().1).ln() / max).clamp(0.0, 1.0) }
+        if max <= 0.0 { 0.0 } else { ((self.duration / self.tl_target().1).ln() / max).clamp(0.0, 1.0) }
     }
 
     fn set_zoom(&mut self, share: f64) {
@@ -1537,7 +2036,7 @@ impl Clipdat {
     }
 
     pub fn pan_timeline(&mut self, share: f64) {
-        let (v0, span) = self.tl_view();
+        let (v0, span) = self.tl_target();
         self.set_tl_view(v0 + span * share, span);
     }
 
@@ -1552,7 +2051,7 @@ impl Clipdat {
 
     /// Turns the page when playback runs out of the visible part.
     fn follow_playhead(&mut self) {
-        let (v0, span) = self.tl_view();
+        let (v0, span) = self.tl_target();
         if !self.paused && self.tl_zoomed() && (self.time < v0 || self.time > v0 + span) {
             self.set_tl_view(self.time - span * 0.05, span);
         }
@@ -1830,6 +2329,7 @@ impl Clipdat {
                 self.jobs.retain(|j| j.ev.state == "running");
                 self.jobs.push(JobView {
                     id,
+                    gone: None,
                     name,
                     label,
                     thumb,
@@ -1920,23 +2420,24 @@ impl Clipdat {
                 return; // the click that closed it shouldn't reopen it
             }
         }
-        let anchor = self.probes.borrow().get(id).copied().unwrap_or_default();
+        let anchor = self.probe(id).unwrap_or_default();
         self.menu = Some(OpenMenu { id, anchor, opts, selected, on_pick });
     }
 
     pub fn close_menu(&mut self) {
         if let Some(m) = self.menu.take() {
             self.menu_closed = Some((m.id, Instant::now()));
+            self.menu_out = Some((m, Instant::now()));
         }
     }
 
     // ---------------------------------------------------------------- drags
 
-    pub fn probe(&self, id: &str) -> Option<Bounds<Pixels>> {
-        self.probes.borrow().get(id).copied()
+    pub fn probe(&self, id: impl Into<gpui::ElementId>) -> Option<Bounds<Pixels>> {
+        self.probes.borrow().get(&id.into()).copied()
     }
 
-    fn frac(&self, id: &str, x: Pixels) -> f64 {
+    fn frac(&self, id: &'static str, x: Pixels) -> f64 {
         let Some(b) = self.probe(id) else { return 0.0 };
         let w = f32::from(b.size.width).max(1.0);
         ((f32::from(x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0) as f64

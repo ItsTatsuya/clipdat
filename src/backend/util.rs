@@ -49,18 +49,29 @@ pub fn open_default_apps_settings() {
 
 #[cfg(windows)]
 mod win {
-    use std::sync::OnceLock;
+    use std::sync::{
+        atomic::{AtomicIsize, Ordering::Relaxed},
+        OnceLock,
+    };
+    use windows::core::w;
     use windows::Win32::{
-        Foundation::{GlobalFree, HANDLE, HWND, LPARAM, POINT, WPARAM},
+        Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH},
+        System::LibraryLoader::GetModuleHandleW,
         System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         },
         UI::{
-            Input::KeyboardAndMouse::{EnableWindow, ReleaseCapture},
+            Accessibility::{SetWinEventHook, HWINEVENTHOOK},
+            HiDpi::GetDpiForSystem,
+            Input::KeyboardAndMouse::ReleaseCapture,
             WindowsAndMessaging::{
-                EnumChildWindows, GetClassNameW, GetCursorPos, PostMessageW, SetWindowPos, HTCAPTION, HWND_BOTTOM, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, WM_NCLBUTTONDOWN,
+                CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetParent,
+                GetWindowThreadProcessId, PostMessageW, RegisterClassW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+                EVENT_OBJECT_LOCATIONCHANGE, GWL_STYLE, HTCAPTION, MSG, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNA, WINEVENT_OUTOFCONTEXT, WM_APP, WM_NCLBUTTONDOWN,
+                WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
             },
         },
     };
@@ -96,30 +107,125 @@ mod win {
         }
     }
 
-    unsafe extern "system" fn find_mpv(h: HWND, lp: LPARAM) -> windows::core::BOOL {
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(h, &mut buf) as usize;
-        if String::from_utf16_lossy(&buf[..n]) == "mpv" {
-            *(lp.0 as *mut isize) = h.0 as isize;
-            return false.into();
+    /// Posted to the video host: become a child of the window in `wparam`, and fit into it again.
+    const ATTACH: u32 = WM_APP + 1;
+    const FIT: u32 = WM_APP + 2;
+    /// A black window that fills the app's, and in it the one mpv draws into.
+    static HOST: AtomicIsize = AtomicIsize::new(0);
+    static STAGE: AtomicIsize = AtomicIsize::new(0);
+    /// The space around the stage: left and right, top, bottom (physical pixels).
+    static INSET: std::sync::Mutex<Inset> = std::sync::Mutex::new((0, 0, 0));
+    pub type Inset = (i32, i32, i32);
+
+    /// The window mpv draws into. It exists before the app's own window does, so the video can load
+    /// while the interface is still starting; `attach_video` then puts it inside that window.
+    ///
+    /// It has its own thread: mpv's window is a child of it, and creating one waits for the
+    /// parent's thread, which must not be the busy main thread. It's disabled, so it and mpv's
+    /// window never take input and every click reaches the GPUI layer above them.
+    pub fn video_host() -> isize {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run = move || unsafe {
+            let instance = GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(host_proc),
+                hInstance: instance,
+                lpszClassName: w!("ClipdatVideo"),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            // About the size it will have, so mpv doesn't start with a resize.
+            let s = GetDpiForSystem() as f64 / 96.0;
+            let (w, h) = ((1360.0 * s) as i32, (765.0 * s) as i32);
+            let style = WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_DISABLED;
+            let host = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("ClipdatVideo"), None, style, 0, 0, w, h, None, None, Some(instance), None);
+            let style = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_DISABLED;
+            let stage = host.as_ref().ok().and_then(|p| CreateWindowExW(Default::default(), w!("ClipdatVideo"), None, style, 0, 0, w, h, Some(*p), None, Some(instance), None).ok());
+            let host = host.map_or(0, |h| h.0 as isize);
+            let stage = stage.map_or(0, |h| h.0 as isize);
+            HOST.store(host, Relaxed);
+            STAGE.store(stage, Relaxed);
+            let _ = tx.send(stage);
+            let mut msg = MSG::default();
+            while host != 0 && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
+        };
+        match std::thread::Builder::new().name("clipdat-video".into()).spawn(run) {
+            Ok(_) => rx.recv().unwrap_or(0),
+            Err(_) => 0,
         }
-        true.into()
     }
 
-    /// Keeps mpv's video window at the bottom and stops it taking mouse input,
-    /// so every click lands on the GPUI layer above it.
-    pub fn tame_mpv_window(parent: isize) -> bool {
-        let mut found: isize = 0;
+    /// Shows the video host inside `window`. Posted, as `SetParent` would re-enter GPUI.
+    pub fn attach_video(window: isize) {
         unsafe {
-            let _ = EnumChildWindows(Some(HWND(parent as _)), Some(find_mpv), LPARAM(&mut found as *mut isize as isize));
-            if found == 0 {
-                return false;
-            }
-            let h = HWND(found as _);
-            let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            let _ = EnableWindow(h, false);
+            let _ = PostMessageW(Some(HWND(HOST.load(Relaxed) as _)), ATTACH, WPARAM(window as usize), LPARAM(0));
         }
-        true
+    }
+
+    unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            ATTACH => {}
+            FIT => {
+                if let Ok(window) = GetParent(h) {
+                    fill_window(window);
+                }
+                return LRESULT(0);
+            }
+            _ => return DefWindowProcW(h, msg, wp, lp),
+        }
+        let window = HWND(wp.0 as _);
+        SetWindowLongPtrW(h, GWL_STYLE, (WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_DISABLED).0 as isize);
+        if SetParent(h, Some(window)).is_ok() {
+            // Follows the window's size. mpv follows the host's in the same way.
+            let mut process = 0;
+            let thread = GetWindowThreadProcessId(window, Some(&mut process));
+            SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(window_moved), process, thread, WINEVENT_OUTOFCONTEXT);
+            fill_window(window);
+            let _ = ShowWindow(h, SW_SHOWNA);
+        }
+        LRESULT(0)
+    }
+
+    unsafe extern "system" fn window_moved(_: HWINEVENTHOOK, _: u32, h: HWND, object: i32, _: i32, _: u32, _: u32) {
+        if object == OBJID_WINDOW.0 {
+            fill_window(h);
+        }
+    }
+
+    /// Makes the video host as big as `window`, if that is the one it's in, and the stage as big as
+    /// the space around it allows.
+    unsafe fn fill_window(window: HWND) {
+        let host = HWND(HOST.load(Relaxed) as _);
+        if GetParent(host) != Ok(window) {
+            return;
+        }
+        let mut r = RECT::default();
+        // Nothing while it's minimized.
+        if GetClientRect(window, &mut r).is_err() || r.right <= 0 || r.bottom <= 0 {
+            return;
+        }
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+        let _ = SetWindowPos(host, None, 0, 0, r.right, r.bottom, flags);
+        let (x, top, bottom) = *INSET.lock().unwrap();
+        let (w, h) = ((r.right - 2 * x).max(16), (r.bottom - top - bottom).max(16));
+        let _ = SetWindowPos(HWND(STAGE.load(Relaxed) as _), None, x, top, w, h, flags);
+    }
+
+    /// Where the video goes inside the window, and where that goes if it moves too. Together, so
+    /// the video keeps its size while the window grows around it.
+    ///
+    /// Must not run inside a GPUI handler, see `set_window_rect`.
+    pub fn place_video(hwnd: isize, inset: Inset, window: Option<WinRect>) {
+        *INSET.lock().unwrap() = inset;
+        if let Some(r) = window {
+            set_window_rect(hwnd, r);
+        }
+        unsafe {
+            let _ = PostMessageW(Some(HWND(HOST.load(Relaxed) as _)), FIT, WPARAM(0), LPARAM(0));
+        }
     }
 
     /// Starts a native window move, as if the user grabbed the title bar.
@@ -141,33 +247,30 @@ mod win {
     type Fit = ((i32, i32, i32, i32), f64);
     static LAST_FIT: std::sync::Mutex<Option<Fit>> = std::sync::Mutex::new(None);
 
-    /// Reshapes the window so its client area has the video's aspect ratio (no black bars).
+    /// Where the window goes so its client area has the video's aspect ratio (no black bars), from
+    /// where it is now. `None` if it's there already.
     /// Keeps roughly the same on-screen area and centre, stays inside the monitor's work area
     /// and never goes below `min` (physical pixels). Skips maximized windows.
-    ///
-    /// Must not run inside a GPUI handler: SetWindowPos sends WM_SIZE synchronously, and GPUI
-    /// would re-enter the app while it is borrowed. Call it from a spawned foreground task.
-    pub fn fit_window_to_aspect(hwnd: isize, aspect: f64, min: (i32, i32)) {
+    pub fn fit_to_aspect(hwnd: isize, aspect: f64, min: (i32, i32)) -> Option<(WinRect, WinRect)> {
         use windows::Win32::{
-            Foundation::RECT,
             Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
-            UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsIconic, IsZoomed, SWP_NOZORDER},
+            UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsZoomed},
         };
         if !(aspect.is_finite() && aspect > 0.0) {
-            return;
+            return None;
         }
         let h = HWND(hwnd as _);
         unsafe {
             if IsZoomed(h).as_bool() || IsIconic(h).as_bool() {
-                return;
+                return None;
             }
             let (mut wr, mut cr) = (RECT::default(), RECT::default());
             if GetWindowRect(h, &mut wr).is_err() || GetClientRect(h, &mut cr).is_err() {
-                return;
+                return None;
             }
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             if !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
-                return;
+                return None;
             }
             let work = mi.rcWork;
             // Frame thickness around the client area (zero or near-zero with GPUI's custom titlebar).
@@ -200,36 +303,45 @@ mod win {
             let x = (cx - w / 2).clamp(work.left, (work.right - w).max(work.left));
             let y = (cy - hh / 2).clamp(work.top, (work.bottom - hh).max(work.top));
             *LAST_FIT.lock().unwrap() = Some(((x, y, w, hh), area));
-            if (x, y, w, hh) == now {
-                return;
-            }
-            let _ = SetWindowPos(h, None, x, y, w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
+            ((x, y, w, hh) != now).then_some((now, (x, y, w, hh)))
         }
     }
 
     pub type WinRect = (i32, i32, i32, i32);
 
-    fn window_rect(h: HWND) -> Option<WinRect> {
-        let mut r = windows::Win32::Foundation::RECT::default();
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r).ok()? };
+    pub fn window_rect(hwnd: isize) -> Option<WinRect> {
+        let mut r = RECT::default();
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(HWND(hwnd as _), &mut r).ok()? };
         Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
     }
 
-    /// Makes the window `by` physical pixels taller, as far as the screen allows, so the clip
-    /// controls don't shrink the video. Returns the window's place before and after.
+    /// Moves and resizes the window.
     ///
-    /// Like `fit_window_to_aspect`, not to be called from inside a GPUI handler.
-    pub fn grow_window(hwnd: isize, by: i32) -> Option<(WinRect, WinRect)> {
+    /// Must not run inside a GPUI handler: SetWindowPos sends WM_SIZE synchronously, and GPUI
+    /// would re-enter the app while it is borrowed. Call it from a spawned foreground task.
+    pub fn set_window_rect(hwnd: isize, (x, y, w, h): WinRect) {
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
+        let win = HWND(hwnd as _);
+        unsafe {
+            if !IsZoomed(win).as_bool() && !IsIconic(win).as_bool() {
+                let _ = SetWindowPos(win, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    /// The window `by` physical pixels taller, as far as the screen allows, so the clip controls
+    /// don't shrink the video. Returns its place now and then.
+    pub fn taller(hwnd: isize, by: i32) -> Option<(WinRect, WinRect)> {
         use windows::Win32::{
             Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
-            UI::WindowsAndMessaging::{IsIconic, IsZoomed, SWP_NOZORDER},
+            UI::WindowsAndMessaging::{IsIconic, IsZoomed},
         };
         let h = HWND(hwnd as _);
         unsafe {
             if IsZoomed(h).as_bool() || IsIconic(h).as_bool() {
                 return None;
             }
-            let before = window_rect(h)?;
+            let before = window_rect(hwnd)?;
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             if !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
                 return None;
@@ -238,24 +350,18 @@ mod win {
             let (top, bottom) = (mi.rcWork.top, mi.rcWork.bottom);
             let tall = (hh + by).min(bottom - top).max(hh);
             let y = if y + tall > bottom { (bottom - tall).max(top.min(y)) } else { y };
-            SetWindowPos(h, None, x, y, w, tall, SWP_NOZORDER | SWP_NOACTIVATE).ok()?;
-            Some((before, window_rect(h)?))
+            Some((before, (x, y, w, tall)))
         }
     }
 
-    /// Undoes `grow_window`, unless the window was resized since.
-    pub fn ungrow_window(hwnd: isize, (before, after): (WinRect, WinRect)) {
-        use windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
-        let h = HWND(hwnd as _);
-        let Some(now) = window_rect(h) else { return };
-        if (now.2, now.3) != (after.2, after.3) {
-            return;
-        }
-        // Moved along with the window if that was dragged.
-        let (x, y) = (before.0 + now.0 - after.0, before.1 + now.1 - after.1);
+    /// False if the user turned off animation effects in Windows.
+    pub fn animations_enabled() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+        let mut on = windows::core::BOOL(1);
         unsafe {
-            let _ = SetWindowPos(h, None, x, y, before.2, before.3, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         }
+        on.as_bool()
     }
 
     pub fn keep_on_top(hwnd: isize, on: bool) {
@@ -342,8 +448,8 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    ask_for_attention, begin_window_drag, bind_to_job, copy_files_to_clipboard, fit_window_to_aspect, grow_window, keep_on_top, play_done_sound, tame_mpv_window,
-    ungrow_window, WinRect,
+    animations_enabled, ask_for_attention, attach_video, begin_window_drag, bind_to_job, copy_files_to_clipboard, fit_to_aspect,
+    keep_on_top, place_video, play_done_sound, set_window_rect, taller, video_host, window_rect, Inset, WinRect,
 };
 
 pub const VIDEO_EXT: &[&str] = &[

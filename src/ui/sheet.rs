@@ -32,6 +32,7 @@ impl Clipdat {
         let bottom = GAP + 64. + 14.;
         let room = un(window.viewport_size().height) - TITLEBAR_H - bottom;
         let lossless = self.mode == Mode::Lossless;
+        let advanced = self.advanced(cx);
         div()
             .id("options")
             .occlude()
@@ -60,12 +61,7 @@ impl Clipdat {
                     .child(self.ib("opts-x", "x", 19., 34., cx, |this, _, _| this.sheet_open = false).map(tip("Close", &["Esc"]))),
             )
             .child(
-                div()
-                    .id("options-body")
-                    .relative()
-                    .max_h(px((room - 61.).max(160.)))
-                    .overflow_y_scroll()
-                    .mb(px(10.))
+                self.scroller("options-body", div().id("options-body").relative().max_h(px((room - 61.).max(160.))).mb(px(10.)), div()
                     .px(px(18.))
                     .py(px(16.))
                     .flex()
@@ -108,7 +104,7 @@ impl Clipdat {
                             .child(self.toggle_row("sw-copy", "Copy to clipboard", None, self.settings.copy_clipboard, cx, |this, v| this.settings.copy_clipboard = v))
                             .child(self.toggle_row("sw-reveal", "Show in folder", None, self.settings.reveal, cx, |this, v| this.settings.reveal = v)),
                     )
-                    .child(self.advanced(cx)),
+                    .child(advanced)),
             )
     }
 
@@ -123,15 +119,11 @@ impl Clipdat {
                 cx,
                 |this, c| {
                     this.codec = c;
-                    // Keep advanced options valid for the codec.
-                    let a = &mut this.settings.adv;
-                    a.profile = match c {
-                        Codec::H264 if !["high", "main", "baseline"].contains(&a.profile.as_str()) => "high".into(),
-                        Codec::Hevc if !["main", "main10"].contains(&a.profile.as_str()) => "main".into(),
-                        Codec::Av1 => "main".into(),
-                        _ => a.profile.clone(),
-                    };
                     if c == Codec::H264 {
+                        // Keep advanced options valid for the codec. The other way around, an H.264
+                        // profile stays as it is: `profile_for` knows what to use instead.
+                        let a = &mut this.settings.adv;
+                        a.profile = export::profile_for("h264", &a.profile).into();
                         a.depth = 8;
                     }
                 },
@@ -223,10 +215,11 @@ impl Clipdat {
         let defaults = Adv::default();
         let a = self.settings.adv.clone();
         let changed = adv_diff(&a, &defaults);
-        let open = self.settings.adv_open;
+        let open = self.settings.adv_open as u8 as f32;
+        let open = self.glide("adv-open", open, open, 220);
+        let h = self.hover(&"adv-h".into());
         let header = div()
             .id("adv-h")
-            .group("btn")
             .relative()
             .h(px(40.))
             .pl(px(12.))
@@ -235,20 +228,18 @@ impl Clipdat {
             .items_center()
             .gap(px(9.))
             .cursor_pointer()
-            .children(btn_face(14.))
+            .map(self.hoverable("adv-h".into()))
+            .children(btn_face(14., h))
             .child(div().child("More options"))
             .child(div().flex_1())
             .when(changed > 0, |d| d.child(div().text_size(tx(13.)).text_color(text2()).child(format!("{changed} changed"))))
-            .child(icon("chev", 18., text2()))
+            .child(chevron(open))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.settings.adv_open = !this.settings.adv_open;
                 this.changed(cx);
             }));
-        let mut body = div();
-        if open {
-            body = self.advanced_body(a, cx);
-        }
-        div().child(header).when(open, |d| d.child(body))
+        let body = (open > 0.).then(|| self.advanced_body(a, cx));
+        div().child(header).when_some(body, |d, body| d.child(self.unfold("adv-body", open, body)))
     }
 
     fn advanced_body(&mut self, a: Adv, cx: &mut Context<Self>) -> Div {
@@ -350,7 +341,11 @@ impl Clipdat {
                         v.push(("lossless".to_string(), Opt::new("Lossless").desc("Huge files").disabled_if(size_mode, "Ignores the size limit")));
                         v
                     }, a.tune.clone(), cx, |t, v| t.settings.adv.tune = v),
-                    self.dd_field("Profile", "a-prof", profile_items, a.profile.clone(), cx, |t, v| t.settings.adv.profile = v),
+                    self.dd_field("Profile", "a-prof", profile_items, export::profile_for(self.codec.id(), &a.profile).to_string(), cx, |t, v| {
+                        // Main is the usual one for HEVC and AV1. It shouldn't become the choice for H.264.
+                        let usual = v == "main" && t.codec != Codec::H264;
+                        t.settings.adv.profile = if usual { "high".into() } else { v };
+                    }),
                     self.dd_field("Bit depth", "a-depth", depth_items, a.depth, cx, |t, v| t.settings.adv.depth = v),
                     self.dd_field("B-frames", "a-bf", u(&[(0, "None", None), (1, "1", None), (2, "2", None), (3, "3", None), (4, "4", Some("Recommended"))]), a.bframes, cx, |t, v| t.settings.adv.bframes = v),
                     self.dd_field("B-frame refs", "a-bref", s(&[("middle", "Middle", Some("Recommended")), ("each", "Each", None), ("disabled", "Off", None)]), a.bref.clone(), cx, |t, v| t.settings.adv.bref = v),
