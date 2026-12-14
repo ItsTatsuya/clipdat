@@ -1,0 +1,849 @@
+//! Window frame, player controls, overlays, jobs, menus.
+
+use std::path::PathBuf;
+
+use gpui::{
+    anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, point, prelude::*, relative, rgb, AnyElement,
+    Context, DispatchPhase, Div, ExternalPaths, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ScrollEvent,
+    SharedString, Stateful, Window, WindowControlArea,
+};
+
+use super::{
+    app::{Clipdat, Drag, GAP, TITLEBAR_H},
+    theme::*,
+    widgets::*,
+};
+use crate::fmt;
+
+/// Id of the audio track menu (see `Clipdat::audio_button`).
+pub const AUDIO_MENU: &str = "audio";
+
+impl Render for Clipdat {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let has = self.path.is_some();
+        self.clip_e = self.clip_tw.follow(has && self.clip_on);
+        self.sheet_e = self.sheet_tw.follow(has && self.clip_on && self.sheet_open);
+        self.drag_e = self.drag_tw.follow(matches!(self.drag, Some(Drag::Seek | Drag::Volume)));
+        self.idle_e = self.idle_tw.follow(self.idle);
+        if [&self.clip_tw, &self.sheet_tw, &self.drag_tw, &self.idle_tw].iter().any(|t| t.animating()) {
+            window.request_animation_frame();
+        }
+        self.layout_dock(window);
+        self.sync_room(window, cx);
+        self.sync_margins(window);
+        self.sync_audio();
+        self.sync_crop();
+        self.sync_need(cx);
+        self.sync_waves(cx);
+        self.sync_keyframes(cx);
+        self.sync_extra_input(window, cx);
+        self.fit_window(window, cx);
+        let e = self.clip_e;
+        div()
+            .id("root")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .font_family(FONT)
+            .text_size(tx(15.))
+            .text_color(text())
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev, window, cx| this.on_key(ev, window, cx)))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                this.wake(cx);
+                // A quick flick off the timeline can skip its own "pointer left" event.
+                if this.hover_tl.is_some() && !this.probe("timeline").is_some_and(|b| b.contains(&ev.position)) {
+                    this.hover_tl = None;
+                    cx.notify();
+                }
+                if this.drag.is_none() {
+                    this.video_move(ev.position, ev.pressed_button == Some(MouseButton::Left), window);
+                }
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.dropping = false;
+                let list = paths.paths();
+                if let Some(p) = list.iter().find(|p| Clipdat::video_ext_ok(p)).or(list.first()) {
+                    this.open_file(p.to_string_lossy().into_owned(), window, cx);
+                }
+            }))
+            .when(self.drag.is_some(), |d| d.child(self.drag_tracker()))
+            .child(self.video_surface(cx))
+            .when(!has, |d| d.child(self.home(window, cx)))
+            .when(has && e > 0.001, |d| d.child(self.frame()))
+            .when_some(self.flash.filter(|_| has), |d, (name, _)| d.child(self.flash_icon(name)))
+            .child(self.titlebar(window, cx))
+            .when(has && e > 0.001, |d| d.child(self.shape_switch(cx)))
+            .when(has && e < 0.999, |d| d.child(self.osc(window, cx)))
+            .when(has && e > 0.001, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(GAP))
+                        .right(px(GAP))
+                        .bottom(px(GAP - (self.dock_h + GAP) * (1. - e)))
+                        .h(px(self.dock_h))
+                        .opacity((e * 1.6).min(1.0))
+                        .child(self.dock(window, cx)),
+                )
+            })
+            .child(self.job_cards(cx))
+            .when(has && self.sheet_e > 0.001, |d| d.child(self.options(window, cx)))
+            .when_some(self.osd.clone(), |d, (t, _)| d.child(self.osd_label(t)))
+            .child(self.toast_list())
+            .when(self.settings_open, |d| d.child(self.settings_modal(cx)))
+            .when(self.menu.is_some(), |d| d.child(self.menu_popup(cx)))
+    }
+}
+
+const CAPTION_W: f32 = 46.;
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+impl Clipdat {
+    /// While a slider / timeline drag is live, follow the mouse at the *window* level.
+    ///
+    /// Element listeners (`on_mouse_move`, `on_mouse_up`) only fire while their element is hovered,
+    /// and the controller, dock and sheet occlude the root. Moves over them were dropped and a
+    /// release over them never ended the drag, so the playhead kept following the cursor.
+    /// `window.on_mouse_event` sees every event regardless of what is under the mouse.
+    fn drag_tracker(&self) -> impl IntoElement {
+        let me = self.me.clone();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let m = me.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let held = ev.pressed_button == Some(MouseButton::Left);
+                    let x = ev.position.x;
+                    let _ = m.update(cx, |this, cx| if held { this.drag_to(x, cx) } else { this.end_drag(cx) });
+                });
+                let m = me.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = m.update(cx, |this, cx| this.end_drag(cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// Click / double-click / drag-to-move on the video itself.
+    fn video_surface(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("hit")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.video_down(ev.position, ev.click_count, window, cx)
+                }),
+            )
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.video_up(cx)))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
+                if dy.abs() > 0.5 && this.path.is_some() {
+                    this.nudge_volume(if dy > 0.0 { 5.0 } else { -5.0 }, cx);
+                }
+            }))
+    }
+
+    /// The window around the video while clipping: mpv draws into the hole.
+    fn frame(&self) -> impl IntoElement {
+        let (x, top, bottom) = self.video_inset();
+        let r = GAP * self.clip_e;
+        let side = || div().absolute().bg(win()).occlude();
+        div()
+            .absolute()
+            .inset_0()
+            .child(side().top_0().left_0().right_0().h(px(top)))
+            .child(side().bottom_0().left_0().right_0().h(px(bottom)))
+            .child(side().top(px(top)).bottom(px(bottom)).left_0().w(px(x)))
+            .child(side().top(px(top)).bottom(px(bottom)).right_0().w(px(x)))
+            // A thick rounded border whose inside is the hole: that rounds its corners.
+            .child(
+                div()
+                    .absolute()
+                    .top(px(top - r))
+                    .bottom(px(bottom - r))
+                    .left(px(x - r))
+                    .right(px(x - r))
+                    .rounded(px(2. * r))
+                    .border(px(r))
+                    .border_color(win()),
+            )
+    }
+
+    fn flash_icon(&self, name: &'static str) -> impl IntoElement {
+        let (x, top, bottom) = self.video_inset();
+        div().absolute().top(px(top)).bottom(px(bottom)).left(px(x)).right(px(x)).flex().items_center().justify_center().child(
+            div().size(px(76.)).rounded(px(26.)).bg(tag_bg()).flex().items_center().justify_center().child(icon(name, 32., text())),
+        )
+    }
+
+    fn osd_label(&self, t: SharedString) -> impl IntoElement {
+        div()
+            .absolute()
+            .top(px(TITLEBAR_H + 14.))
+            .left(px(GAP + 14.))
+            .px(px(14.))
+            .py(px(8.))
+            .rounded(px(13.))
+            .bg(tag_bg())
+            .font_features(tnum())
+            .child(t)
+    }
+
+    fn titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fs = window.is_fullscreen();
+        let has = self.path.is_some();
+        let wide = un(window.viewport_size().width) >= 860.;
+        let caption = |id: &'static str, name: &'static str, area: WindowControlArea, close: bool| {
+            div()
+                .id(id)
+                .w(px(CAPTION_W))
+                .h(px(40.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .window_control_area(area)
+                // Occlude so the video surface underneath never sees these clicks (it would toggle pause).
+                .occlude()
+                .hover(move |s| s.bg(if close { red().opacity(0.85) } else { rgba_white(0x18) }))
+                .child(icon(name, 17., text()))
+        };
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(TITLEBAR_H))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .pl(px(18.))
+            .opacity(1. - self.idle_e)
+            // Keeps the title readable on a bright video.
+            .when(has && self.clip_e < 1., |d| {
+                let a = 0.8 * (1. - self.clip_e);
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(TITLEBAR_H + 40.))
+                        .bg(linear_gradient(180., linear_color_stop(black().opacity(a), 0.), linear_color_stop(black().opacity(0.), 1.))),
+                )
+            })
+            // Drag strip as a sibling of the buttons, never their parent: GPUI returns the first
+            // window-control hitbox under the mouse, so a wrapping Drag area would swallow min/max/close
+            // (they'd all hit-test as HTCAPTION).
+            .child(div().id("drag").absolute().top_0().bottom_0().left_0().right(px(if fs { 0. } else { CAPTION_W * 3. })).window_control_area(WindowControlArea::Drag).occlude())
+            .child(
+                div().absolute().left_0().right_0().flex().justify_center().child(
+                    div().max_w(relative(if wide { 0.42 } else { 0.3 })).overflow_hidden().whitespace_nowrap().text_ellipsis().when(has, |d| {
+                        let l = &self.label;
+                        d.child(if l.when.is_empty() { l.title.clone() } else { format!("{} · {}", l.title, l.when) })
+                    }),
+                ),
+            )
+            .child(div().mr(px(6.)).child(logo(30.)))
+            .when(has, |d| {
+                d.child(
+                    self.button("home", Some("home"), if wide { "Recordings" } else { "" }, false, cx, |this, w, cx| this.close_file(w, cx))
+                        .occlude()
+                        .map(tip("Back to your recordings", &[])),
+                )
+            })
+            .child(div().flex_1())
+            .when_some(self.update_label(), |d, (label, hint)| {
+                // In a narrow window only the icon, next to the title.
+                let label = if un(window.viewport_size().width) >= 1150. { label } else { String::new() };
+                d.child(self.button("update", Some("update"), label, false, cx, |this, _, cx| this.next_update_step(cx)).font_features(tnum()).occlude().map(tip(hint, &[])))
+            })
+            .when(!has || self.clip_e > 0.5, |d| {
+                d.child(
+                    self.button("choose", Some("folder"), if wide { "Open file" } else { "" }, false, cx, |this, w, cx| this.open_dialog(w, cx))
+                        .occlude()
+                        .map(tip("Or drop a video anywhere in this window", &["Ctrl", "O"])),
+                )
+            })
+            .child(self.button("gear", Some("gear"), "", false, cx, |this, _, cx| this.open_settings(this.settings_tab, cx)).occlude().map(tip("Settings", &["Ctrl", ","])))
+            .when(!fs, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .child(caption("min", "min", WindowControlArea::Min, false))
+                        .child(caption("max", "max", WindowControlArea::Max, false))
+                        .child(caption("close", "close", WindowControlArea::Close, true)),
+                )
+            })
+            .when(fs, |d| d.child(div().w(px(8.))))
+    }
+
+    /// The player's controls.
+    fn osc(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fs = window.is_fullscreen();
+        let small = un(window.viewport_size().width) < 800.;
+        // Whatever isn't being dragged steps back.
+        let dim = |other: bool| if other { lerp(1., 0.22, self.drag_e) } else { 1. };
+        let (seeking, volume) = (!self.drag_volume, self.drag_volume);
+        div()
+            .absolute()
+            .bottom(px(20. - 36. * self.clip_e))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .opacity((1. - self.idle_e) * (1. - self.clip_e))
+            .child(
+                div()
+                    .id("osc")
+                    .occlude()
+                    .relative()
+                    .w(px(820.))
+                    .max_w(relative(0.94))
+                    .p(px(13.))
+                    .rounded(px(22.))
+                    .shadow_lg()
+                    .children(panel_face(22.))
+                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                        this.over_controls = *h;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .mb(px(8.))
+                            .px(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(13.))
+                            .text_size(tx(14.))
+                            .font_features(tnum())
+                            .opacity(dim(volume))
+                            .child(div().min_w(px(34.)).child(fmt::short(self.time)))
+                            .child(self.seek_bar(cx))
+                            .child(div().min_w(px(34.)).flex().justify_end().text_color(text2()).child(fmt::short(self.duration))),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .opacity(dim(seeking))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        self.ib("mute", if self.muted || self.volume == 0. { "mute" } else { "vol" }, 19., 38., cx, |this, _, _| {
+                                            this.mpv_cmd(vec![serde_json::json!("cycle"), serde_json::json!("mute")])
+                                        })
+                                        .map(tip(if self.muted { "Unmute" } else { "Mute" }, &["M"])),
+                                    )
+                                    .child(self.volume_bar(if small { 80. } else { 120. }, cx))
+                                    .when(self.audio_track_count() > 0, |d| d.child(div().min_w(px(0.)).opacity(dim(volume)).child(self.audio_button(cx)))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .opacity(dim(volume))
+                                    .child(self.ib("rew", "rew", 19., 38., cx, |this, _, _| this.seek(this.time - this.settings.skip, true)).map(tip(format!("Back {} seconds", self.settings.skip), &["←"])))
+                                    .child(self.play_button("pp", cx))
+                                    .child(self.ib("ff", "ff", 19., 38., cx, |this, _, _| this.seek(this.time + this.settings.skip, true)).map(tip(format!("Forward {} seconds", self.settings.skip), &["→"]))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .justify_end()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .opacity(dim(volume))
+                                    .child(
+                                        self.button("clip", Some("scissors"), "Clip", true, cx, |this, _, _| this.set_clip_mode(true))
+                                            .child(key_cap("C").bg(rgb(0xcfced6)).text_color(rgb(0x4a4950)).mr(px(-5.)))
+                                            .map(tip("Cut a clip out of this recording", &[])),
+                                    )
+                                    .child(
+                                        self.ib("fs", if fs { "unfull" } else { "full" }, 19., 38., cx, |this, w, _| this.toggle_fullscreen(w))
+                                            .map(tip(if fs { "Exit fullscreen" } else { "Fullscreen" }, &["F"])),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    /// A bar that swells to `held` px while dragged. `e` is 1 while it is.
+    fn live_bar(&self, frac: f32, e: f32, held: f32, color: gpui::Hsla) -> Div {
+        bar(lerp(4., held, e), frac, color).when(e < 0.01, |d| d.group_hover("bar", |s| s.h(px(6.))))
+    }
+
+    /// Where the number floats above a bar while it's dragged.
+    fn bubble(&self, x: f32, bottom: f32) -> Div {
+        // Zero-width, so the label is centered on `x` whatever its length.
+        div().absolute().bottom(px(bottom)).left(px(x)).w(px(0.)).flex().justify_center().opacity(self.drag_e)
+    }
+
+    fn volume_bar(&self, w: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let e = if self.drag_volume { self.drag_e } else { 0. };
+        // The bar is 0-100%. The keyboard and the wheel go up to 150%, for quiet recordings.
+        let frac = (self.volume / 100.).min(1.) as f32;
+        div()
+            .id("volume")
+            .group("bar")
+            .relative()
+            .w(px(w))
+            .h(px(38.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .child(self.probe_el("volume"))
+            .child(self.live_bar(frac, e, 10., if self.muted { rgb(0x97969d).into() } else { white() }))
+            .when(e > 0.01, |d| {
+                d.child(
+                    self.bubble((frac * w).clamp(20., w - 20.), 33.).child(
+                        div()
+                            .flex_none()
+                            .px(px(12.))
+                            .py(px(3.))
+                            .rounded(px(15.))
+                            .bg(rgb(0x1b1b1d))
+                            .border_1()
+                            .border_color(rgb(0x3d3d40))
+                            .text_size(tx(17.))
+                            .whitespace_nowrap()
+                            .font_features(tnum())
+                            .child(if self.volume == 0. { "Muted".to_string() } else { format!("{}%", self.volume) }),
+                    ),
+                )
+            })
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                this.begin_drag(Drag::Volume, ev.position.x, cx);
+                cx.stop_propagation();
+            }))
+    }
+
+    fn seek_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let d = self.duration.max(0.001);
+        let p = (self.time / d).clamp(0.0, 1.0) as f32;
+        let e = if self.drag_volume { 0. } else { self.drag_e };
+        let bounds = self.probe("seek");
+        let width = bounds.map_or(0., |b| un(b.size.width));
+        let from = (self.drag_from / d) as f32;
+        let hover_x = self.hover_seek.filter(|_| e < 0.01 && self.drag.is_none());
+        let r = px(lerp(2., 7., e));
+        div()
+            .id("seek")
+            .group("bar")
+            .relative()
+            .flex_1()
+            .h(px(22.))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .child(self.probe_el("seek"))
+            .child(
+                self.live_bar(0., e, 14., white())
+                    // Parts that are being clipped.
+                    .children(self.segs.iter().map(|g| {
+                        div().absolute().top_0().bottom_0().bg(rgb(0x7d7c84)).left(relative((g.a / d) as f32)).w(relative(((g.b - g.a) / d) as f32))
+                    }))
+                    // The stretch skipped back over.
+                    .when(e > 0.01 && from > p, |el| el.child(div().absolute().top_0().bottom_0().bg(rgb(0x97969d)).left(relative(p)).w(relative(from - p))))
+                    .child(div().absolute().left_0().top_0().bottom_0().rounded_l(r).when(p > 0.995, |d| d.rounded(r)).bg(white()).w(relative(p))),
+            )
+            // Where playback was before the drag.
+            .when(e > 0.01, |el| el.child(div().absolute().top_0().bottom_0().w(px(2.)).ml(px(-1.)).left(relative(from)).bg(text().opacity(0.8 * e))))
+            .when(e > 0.01, |el| {
+                let by = (self.time - self.drag_from).round();
+                let away = match by.abs() {
+                    0. => String::new(),
+                    s if s < 60. => format!("{s} s"),
+                    s => fmt::short(s),
+                };
+                el.child(
+                    self.bubble((p * width).clamp(80., (width - 80.).max(80.)), 38.).child(
+                        div()
+                            .flex_none()
+                            .px(px(18.))
+                            .pt(px(6.))
+                            .pb(px(8.))
+                            .rounded(px(18.))
+                            .bg(rgb(0x1b1b1d))
+                            .border_1()
+                            .border_color(rgb(0x3d3d40))
+                            .shadow_lg()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(10.))
+                            .whitespace_nowrap()
+                            .child(div().text_size(tx(28.)).line_height(tx(36.)).child(fmt::short(self.time)))
+                            .when(!away.is_empty(), |d| d.child(div().text_size(tx(15.)).text_color(text2()).child(format!("{away} {}", if by < 0. { "back" } else { "ahead" })))),
+                    ),
+                )
+            })
+            .when_some(hover_x.zip(bounds), |el, (x, b)| {
+                let rel = x - un(b.origin.x);
+                let t = (rel / width.max(1.)).clamp(0., 1.) as f64 * d;
+                el.child(self.preview(rel, width, t, 34.))
+            })
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.hover_seek = Some(un(ev.position.x));
+                cx.notify();
+            }))
+            .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                if !*h {
+                    this.hover_seek = None;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                this.begin_drag(Drag::Seek, ev.position.x, cx);
+                cx.stop_propagation();
+            }))
+    }
+
+    /// Thumbnail + time above a seek surface. `x` is relative to the surface.
+    pub fn preview(&self, x: f32, width: f32, t: f64, bottom: f32) -> AnyElement {
+        const W: f32 = 208.;
+        let th = fmt::nearest(&self.thumbs, t).map(|t| PathBuf::from(&t.path));
+        let left = (x - W / 2.).clamp(-8., (width - W + 8.).max(-8.));
+        div()
+            .absolute()
+            .bottom(px(bottom))
+            .left(px(left))
+            .w(px(W))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .when_some(th, |d, p| {
+                d.child(
+                    div()
+                        .relative()
+                        .w(px(W))
+                        .h(px(W * 9. / 16.))
+                        .rounded(px(14.))
+                        .bg(black())
+                        .shadow_lg()
+                        .child(img(p).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover))
+                        .child(div().absolute().inset_0().rounded(px(14.)).border_1().border_color(rail())),
+                )
+            })
+            .child(div().px(px(9.)).py(px(2.)).rounded(px(8.)).bg(tag_bg()).text_size(tx(13.5)).font_features(tnum()).child(fmt::short(t)))
+            .into_any_element()
+    }
+
+    /// Shows which audio tracks are playing (and go into the clip); opens the track picker.
+    pub fn audio_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let picked = self.settings.adv.picked_tracks(self.audio_track_count());
+        let label = match picked.as_slice() {
+            [] => "No sound".to_string(),
+            [t] => self.track_name(*t),
+            many => format!("{} tracks", many.len()),
+        };
+        let open = self.menu.as_ref().is_some_and(|m| m.id == AUDIO_MENU);
+        div()
+            .id(AUDIO_MENU)
+            .relative()
+            .h(px(38.))
+            .max_w(px(170.))
+            .px(px(11.))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .rounded(px(14.))
+            .when(open, |d| d.bg(hover()))
+            .cursor_pointer()
+            .text_color(text2())
+            .hover(|s| s.bg(hover()).text_color(text()))
+            .child(self.probe_el(AUDIO_MENU))
+            .child(icon("lanes", 19., text2()))
+            .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.menu.as_ref().is_some_and(|m| m.id == AUDIO_MENU) {
+                    this.close_menu();
+                } else {
+                    // Its contents are the tracks, not a list of options.
+                    this.open_menu(AUDIO_MENU, Vec::new(), 0, std::rc::Rc::new(|_, _, _, _| {}));
+                }
+                cx.notify();
+            }))
+            .when(!open, |d| d.map(tip("Audio tracks", &[])))
+    }
+
+    /// The label the recorder gave a track, or its number.
+    pub fn track_name(&self, i: usize) -> String {
+        match self.info.as_ref().and_then(|x| x.audio.get(i)) {
+            Some(t) if !t.title.is_empty() => t.title.clone(),
+            _ => format!("Track {}", i + 1),
+        }
+    }
+
+    /// The checkbox of one audio track.
+    pub fn track_check(&self, id: &'static str, i: usize, on: bool, size: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id((id, i))
+            .min_w(px(0.))
+            .flex()
+            .items_center()
+            .gap(px(if size < 20. { 9. } else { 11. }))
+            .cursor_pointer()
+            .text_color(if on { text() } else { text2() })
+            .child(check_box(on, size))
+            .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.track_name(i)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_track(i);
+                this.changed(cx);
+            }))
+    }
+
+    fn job_cards(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .right(px(GAP + 14.))
+            // Above the player's controls, or the dock.
+            .bottom(px(if self.path.is_some() { lerp(134., self.dock_h + GAP + 28., self.clip_e) } else { GAP }))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(self.jobs.iter().map(|j| {
+                let id = j.id;
+                let e = &j.ev;
+                let running = e.state == "running";
+                let (line, color): (String, gpui::Hsla) = match e.state.as_str() {
+                    "running" => {
+                        let what = match e.phase.as_str() {
+                            "starting" | "analyzing" => "Checking the footage".to_string(),
+                            "re-encoding" => "Making it fit".to_string(),
+                            "refining" => "Room to spare, improving quality".to_string(),
+                            "merging" => "Joining the parts".to_string(),
+                            _ if j.label == "lossless" => "Copying".to_string(),
+                            _ if e.height > 0 => format!("Exporting {}p{}", e.height, e.out_fps),
+                            _ => "Exporting".to_string(),
+                        };
+                        let fps = if e.fps > 0.0 { format!(" · {} fps", e.fps.round()) } else { String::new() };
+                        (format!("{what} · {}%{fps}", (e.progress * 100.0).floor()), text2())
+                    }
+                    "done" => {
+                        let res = if e.height > 0 && j.label != "lossless" { format!("{}p{} · ", e.height, e.out_fps) } else { String::new() };
+                        let files = if e.outputs.len() > 1 { format!(" · {} files", e.outputs.len()) } else { String::new() };
+                        let tail = match e.message.as_str() {
+                            "copied" => " · Copied, paste with Ctrl+V",
+                            "clipboard failed" => " · Saved, but couldn't copy it",
+                            _ => " · Saved",
+                        };
+                        (format!("{res}{} MB{files}{tail}", fmt::mb(e.bytes as f64 / 1e6)), text2())
+                    }
+                    "cancelled" => ("Cancelled".into(), text2()),
+                    _ => (e.message.clone(), red()),
+                };
+                let bar_color = if e.state == "error" { red() } else { white() };
+                let prog = if e.state == "done" { 1.0 } else { e.progress as f32 };
+                div()
+                    .id(("job", id as usize))
+                    .occlude()
+                    .relative()
+                    .w(px(400.))
+                    .p(px(12.))
+                    .rounded(px(20.))
+                    .shadow_lg()
+                    .children(panel_face(20.))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .w(px(80.))
+                                    .h(px(45.))
+                                    .rounded(px(10.))
+                                    .bg(black())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_none()
+                                    .map(|d| match &j.thumb {
+                                        Some(t) => d.child(img(PathBuf::from(t)).size_full().rounded(px(10.)).object_fit(ObjectFit::Cover)),
+                                        None => d.child(icon("film", 18., text3())),
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("{}.mp4", j.name)))
+                                    .child(div().mt(px(1.)).text_size(tx(13.)).text_color(color).font_features(tnum()).child(line))
+                                    .child(div().mt(px(8.)).child(bar(4., prog, bar_color))),
+                            )
+                            .child(if running {
+                                self.ib(("cancel", id as usize), "stop", 16., 34., cx, move |this, _, _| this.cancel_job(id))
+                            } else {
+                                self.ib(("dismiss", id as usize), "x", 17., 34., cx, move |this, _, _| this.jobs.retain(|j| j.id != id))
+                            }),
+                    )
+                    .when(e.state == "done", |d| {
+                        let out = e.outputs.first().cloned().unwrap_or_default();
+                        d.child(
+                            div()
+                                .relative()
+                                .mt(px(12.))
+                                .flex()
+                                .gap(px(8.))
+                                .child(self.button(("again", id as usize), Some("copy"), if e.message == "copied" { "Copy again" } else { "Copy" }, false, cx, move |this, _, cx| this.copy_outputs(id, cx)).flex_1().justify_center())
+                                .child(self.button(("reveal", id as usize), Some("folder"), "Show in folder", false, cx, move |_, _, _| crate::backend::util::reveal_in_explorer(&out)).flex_1().justify_center()),
+                        )
+                    })
+            }))
+    }
+
+    fn toast_list(&self) -> impl IntoElement {
+        div()
+            .absolute()
+            .top(px(TITLEBAR_H + 10.))
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .children(self.toasts.iter().map(|t| {
+                div()
+                    .max_w(px(560.))
+                    .px(px(15.))
+                    .py(px(10.))
+                    .rounded(px(16.))
+                    .bg(menu_bg())
+                    .border_1()
+                    .border_color(line2())
+                    .shadow_lg()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(icon(if t.error { "warn" } else { "info" }, 19., if t.error { red() } else { text() }))
+                    .child(div().min_w(px(0.)).child(t.text.clone()))
+            }))
+    }
+
+    fn menu_popup(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = self.menu.as_ref().unwrap();
+        let a = m.anchor;
+        let audio = m.id == AUDIO_MENU;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if audio {
+            let n = self.audio_track_count();
+            let picked = self.settings.adv.picked_tracks(n);
+            rows.extend((0..n).map(|i| {
+                self.track_check("menu-trk", i, picked.contains(&i), 20., cx)
+                    .w(px(250.))
+                    .h(px(40.))
+                    .px(px(10.))
+                    .rounded(px(13.))
+                    .hover(|s| s.bg(rgb(0x333337)))
+                    .into_any_element()
+            }));
+        }
+        let mut last_group: Option<&'static str> = None;
+        for (i, o) in m.opts.iter().enumerate() {
+            if let Some(g) = o.group.filter(|g| Some(*g) != last_group) {
+                rows.push(
+                    div()
+                        .px(px(10.))
+                        .pt(px(8.))
+                        .pb(px(4.))
+                        .when(i > 0, |d| d.mt(px(4.)).border_t_1().border_color(line2()))
+                        .text_size(tx(13.))
+                        .text_color(text3())
+                        .child(g)
+                        .into_any_element(),
+                );
+                last_group = o.group;
+            }
+            let selected = i == m.selected;
+            let disabled = o.disabled.is_some();
+            let sub = o.disabled.clone().or(o.desc.clone());
+            rows.push(
+                div()
+                    .id(("menu-item", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .pl(px(8.))
+                    .pr(px(10.))
+                    .py(px(8.))
+                    .rounded(px(12.))
+                    .when(disabled, |d| d.opacity(0.35))
+                    .when(!disabled, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(rgb(0x333337))).on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(f) = this.menu.as_ref().map(|m| m.on_pick.clone()) {
+                                f(this, i, window, cx);
+                            }
+                            this.close_menu();
+                            this.changed(cx);
+                        }))
+                    })
+                    .child(div().w(px(16.)).flex_none().when(selected, |d| d.child(icon("check", 17., text()))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(o.label.clone())
+                            .when_some(sub, |d, s| d.child(div().mt(px(1.)).text_size(tx(13.)).text_color(text3()).child(s))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        deferred(
+            anchored()
+                // The audio button sits near the bottom of the window, so its menu opens upwards.
+                .when(audio, |m| m.anchor(gpui::Anchor::BottomLeft).position(point(a.origin.x, a.origin.y - px(6.))))
+                .when(!audio, |m| m.position(point(a.origin.x, a.origin.y + a.size.height + px(6.))))
+                .snap_to_window_with_margin(px(8.)).child(
+                div()
+                    .id("menu")
+                    .occlude()
+                    .min_w(a.size.width)
+                    .max_h(px(380.))
+                    .overflow_y_scroll()
+                    .p(px(7.))
+                    .rounded(px(19.))
+                    .bg(menu_bg())
+                    .border_1()
+                    .border_color(line2())
+                    .shadow_lg()
+                    .font_family(FONT)
+                    .text_size(tx(15.))
+                    .text_color(text())
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.close_menu();
+                        cx.notify();
+                    }))
+                    .children(rows),
+            ),
+        )
+        .with_priority(10)
+    }
+}

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <!-- Clipdat mark without the tile (the play button takes currentColor). -->
+  <path d="M3.8 2.9 L7.2 4.64 L7.2 19.36 L3.8 21.1 Z M14.3 8.27 L21.6 12 L14.3 15.73 Z" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M11 2.5 L11 21.5" fill="none" stroke="#ff4a40" stroke-width="2" stroke-linecap="round"/>
+</svg>

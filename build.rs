@@ -1,0 +1,26 @@
+/// Cargo only warns when a `[patch]` no longer matches (after a GPUI upgrade), but without it the
+/// whole UI is hidden behind the video. A crate that comes from a path has no `source` in the lockfile.
+fn check_gpui_patch() {
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    let lock = std::fs::read_to_string("Cargo.lock").unwrap_or_default().replace('\r', "");
+    let patched = lock
+        .split("[[package]]")
+        .filter(|p| p.contains("name = \"gpui-pre-d3d11\""))
+        .all(|p| !p.contains("source = "));
+    assert!(patched, "vendor/gpui-pre-d3d11 is not in use: update it (docs/DEVELOPMENT.md, \"Upgrading GPUI\")");
+}
+
+fn main() {
+    check_gpui_patch();
+    // Exe icon (Explorer, taskbar).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("assets/icon.ico");
+        res.set("ProductName", "Clipdat");
+        res.set("FileDescription", "Clipdat - video player and clipper");
+        if let Err(e) = res.compile() {
+            println!("cargo:warning=icon resource not embedded: {e}");
+        }
+    }
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+}

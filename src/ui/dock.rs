@@ -1,0 +1,647 @@
+//! Clip mode: transport, the timeline with its parts and waveforms, and the size / export row.
+
+use std::path::PathBuf;
+
+use gpui::{
+    canvas, div, fill, img, point, prelude::*, px as raw, rgb, size, AnyElement, Bounds, Context, Div, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, ScrollEvent, SharedString, Stateful, Window,
+};
+
+use super::{
+    app::{Clipdat, Drag, Opt, LANES_GAP, LANE_H},
+    theme::*,
+    widgets::*,
+};
+use crate::{backend::settings::Mode, fmt, planner::Look};
+
+/// The ruler above the film strip, and the strip.
+const RULER_H: f32 = 22.0;
+const STRIP_H: f32 = 58.0;
+const TILE_W: f32 = STRIP_H * 16.0 / 9.0;
+const HANDLE_W: f32 = 12.0;
+/// The column with the track names.
+const LABELS_W: f32 = 152.0;
+
+pub const SIZES: [f64; 4] = [10.0, 20.0, 50.0, 500.0];
+
+/// 01:23.4, for the flags on the ruler.
+fn tenths(t: f64) -> String {
+    let mut s = fmt::long(t);
+    s.pop();
+    s
+}
+
+impl Clipdat {
+    pub fn dock(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let w = un(window.viewport_size().width);
+        div()
+            .id("dock")
+            .occlude()
+            .relative()
+            .size_full()
+            .children(panel_face(20.))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.transport(w, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .px(px(14.))
+                            .pt(px(10.))
+                            .flex()
+                            .child(self.labels(cx))
+                            .child(self.timeline(cx)),
+                    )
+                    .child(self.export_row(w, cx)),
+            )
+    }
+
+    fn transport(&self, w: f32, cx: &mut Context<Self>) -> Div {
+        // Narrow windows lose the hints first, then the words.
+        let (keys, total, words) = (w >= 1340., w >= 1200., w >= 1060.);
+        let cut = |id: &'static str, ic: &'static str, label: &'static str, key: &'static str, hint: &'static str, cx: &mut Context<Self>, on: fn(&mut Clipdat)| {
+            self.button(id, Some(ic), if words { label } else { "" }, false, cx, move |this, _, _| on(this))
+                .when(keys, |d| d.child(key_cap(key).mr(px(-4.))))
+                .map(tip(hint, match key {
+                    "I" => &["I"],
+                    "O" => &["O"],
+                    _ => &["N"],
+                }))
+        };
+        let last = |id: &'static str, label: &'static str, secs: f64, cx: &mut Context<Self>| {
+            self.button(id, None, label, false, cx, move |this, _, _| this.clip_last(secs)).px(px(13.)).map(tip(format!("Clip the last {label} of the recording"), &[]))
+        };
+        div()
+            .flex_none()
+            .px(px(14.))
+            .pt(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .child(self.button("pf", Some("stepb"), "", false, cx, |this, _, _| this.frame_step(false)).map(tip("Previous frame", &[","])))
+            .child(self.play_button("dpp", cx))
+            .child(self.button("nf", Some("stepf"), "", false, cx, |this, _, _| this.frame_step(true)).map(tip("Next frame", &["."])))
+            .child(
+                div()
+                    .ml(px(8.))
+                    .mr(px(8.))
+                    .flex()
+                    .items_baseline()
+                    .gap(px(6.))
+                    .whitespace_nowrap()
+                    .font_features(tnum())
+                    .child(div().text_size(tx(19.)).child(fmt::long(self.time)))
+                    .when(total, |d| d.child(div().text_color(text3()).child(format!("/ {}", fmt::long(self.duration))))),
+            )
+            .when(total, |d| d.child(vline(24.).mr(px(6.))))
+            .child(cut("in", "in", "Set start", "I", "Start this part at the playhead", cx, |t| t.set_in()))
+            .child(cut("out", "out", "Set end", "O", "End this part at the playhead", cx, |t| t.set_out()))
+            .child(cut("seg", "plus", "Add part", "N", "Add another part of the recording to the clip", cx, |t| t.new_segment()))
+            .child(div().flex_1())
+            .when(total, |d| d.child(div().mr(px(4.)).whitespace_nowrap().text_color(text2()).child("Keep last")))
+            .child(last("l15", "15 s", 15., cx))
+            .child(last("l30", "30 s", 30., cx))
+            .child(last("l60", "1 min", 60., cx))
+            .when(total, |d| d.child(vline(24.).mx(px(6.))))
+            .child(self.button("dclose", Some("down"), "", false, cx, |this, _, _| this.set_clip_mode(false)).map(tip("Back to watching", &["C"])))
+    }
+
+    /// Zoom, and a checkbox next to every waveform.
+    fn labels(&self, cx: &mut Context<Self>) -> Div {
+        let n = self.audio_track_count();
+        let picked = self.settings.adv.picked_tracks(n);
+        div()
+            .w(px(LABELS_W))
+            .flex_none()
+            .pr(px(12.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .mt(px(RULER_H))
+                    .h(px(STRIP_H))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                self.ib("zfit", "zoom", 19., 28., cx, |this, _, _| this.fit_timeline())
+                                    .map(tip("Show the whole recording. Scroll on the timeline to zoom, Shift+scroll to move along", &["0"])),
+                            )
+                            .child(div().flex_1().child(self.slider("zoom", self.zoom() as f32, Drag::Zoom, cx))),
+                    )
+                    // Without room for waveforms the tracks are in a menu.
+                    .when(self.lanes == 0 && n > 0, |d| d.child(div().ml(px(-6.)).child(self.audio_button(cx).h(px(30.)).max_w(px(LABELS_W - 8.))))),
+            )
+            .when(self.lanes > 0, |d| {
+                d.child(div().h(px(LANES_GAP + 2.))).children((0..self.lanes).map(|i| self.track_check("lane-trk", i, picked.contains(&i), 17., cx).h(px(LANE_H)).flex_none()))
+            })
+    }
+
+    /// Sizes and qualities in one control. `None` in the label position is a divider.
+    fn targets(&self) -> Vec<((Mode, f64), SharedString)> {
+        let mut v: Vec<((Mode, f64), SharedString)> = SIZES.iter().map(|m| ((Mode::Size, *m), format!("{m} MB").into())).collect();
+        if !SIZES.contains(&self.mb) {
+            v.push(((Mode::Size, self.mb), format!("{} MB", self.mb).into()));
+        }
+        v.push(((Mode::Quality, 0.0), "Best quality".into()));
+        v.push(((Mode::Lossless, 0.0), "Original".into()));
+        v
+    }
+
+    fn export_row(&self, w: f32, cx: &mut Context<Self>) -> Div {
+        let target = (self.mode, if self.mode == Mode::Size { self.mb } else { 0.0 });
+        let set = |this: &mut Clipdat, (mode, mb): (Mode, f64)| {
+            this.mode = mode;
+            if mode == Mode::Size {
+                this.mb = mb;
+            }
+        };
+        let files = if self.merge { 1 } else { self.segs.len() };
+        let secs = self.total_duration();
+        let label = if files > 1 {
+            format!("Export {files} files")
+        } else if secs < 10. {
+            format!("Export {secs:.1} s")
+        } else {
+            format!("Export {} s", secs.round())
+        };
+        let ready = self.mode != Mode::Size || self.plan().ok;
+        div()
+            .flex_none()
+            .h(px(64.))
+            .px(px(14.))
+            .border_t_1()
+            .border_color(line())
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(if w >= 1180. {
+                let mut opts: Vec<_> = self.targets().into_iter().map(|(v, l)| (v, l, false)).collect();
+                opts.insert(opts.len() - 2, ((Mode::Size, -1.0), "".into(), false));
+                self.seg("target", target, opts, false, cx, set).into_any_element()
+            } else {
+                div().w(px(150.)).flex_none().child(self.dd("target-dd", self.targets().into_iter().map(|(v, l)| (v, Opt::new(l))).collect(), target, cx, set)).into_any_element()
+            })
+            .when(self.mode == Mode::Quality, |d| {
+                d.child(
+                    div()
+                        .w(px(if w >= 1300. { 170. } else { 110. }))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(self.slider("quality", (self.quality / 100.0) as f32, Drag::Quality, cx))
+                        .child(badge(format!("{:.0}", self.quality))),
+                )
+            })
+            .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(self.verdict(w >= 960.)))
+            .child(
+                self.button("opts", Some("tune"), if w >= 960. { "Options" } else { "" }, false, cx, |this, _, _| this.sheet_open = !this.sheet_open)
+                    .map(tip("Format, sound, file name and more", &["E"])),
+            )
+            .child(
+                self.button("go", Some("export"), label, true, cx, |this, w, cx| this.start_export(w, cx))
+                    .font_features(tnum())
+                    .when(!ready, |d| d.opacity(0.45))
+                    .map(tip("Export with these settings", &["Ctrl", "E"])),
+            )
+    }
+
+    /// What the export will look like: resolution, a four-step rating and a word or a size.
+    fn verdict(&self, words: bool) -> AnyElement {
+        let warn = |t: String| note("warn", text(), t).text_size(tx(14.)).whitespace_nowrap().into_any_element();
+        let plan = self.plan();
+        if self.mode == Mode::Size && !plan.ok {
+            return warn(format!("Too long for {} MB", self.mb));
+        }
+        if self.snaps_to_keyframe(self.act) {
+            let off = self.segs.get(self.act).filter(|_| !self.keyframes.is_empty()).map_or(0.0, |g| g.a - self.keyframe_before(g.a));
+            if off > 0.05 {
+                return warn(format!("When joined, part {} starts {off:.1} s earlier", self.act + 1));
+            }
+        }
+        let src = self.info.as_ref().map_or(1080, |i| i.height);
+        let about = format!("About {} MB", fmt::mb(self.estimate_mb()));
+        let (height, steps, word) = match self.mode {
+            Mode::Size if self.unmeasured() => return div().ml(px(8.)).whitespace_nowrap().text_color(text3()).child("Checking quality…").into_any_element(),
+            Mode::Size => {
+                let (steps, word) = match self.forecast().map(|f| f.0) {
+                    Some(Look::Excellent) => (4, "Excellent"),
+                    Some(Look::Good) => (3, "Good"),
+                    Some(Look::Fair) => (2, "Fair"),
+                    Some(Look::Rough) => (1, "Rough"),
+                    None => (0, ""),
+                };
+                (plan.height, steps, word.to_string())
+            }
+            Mode::Quality => {
+                let steps = if self.quality > 84. { 4 } else if self.quality > 59. { 3 } else if self.quality > 30. { 2 } else { 1 };
+                (if self.q_res > 0 { self.q_res } else { src }, steps, about)
+            }
+            Mode::Lossless => (src, 4, about),
+        };
+        let color = if steps == 1 { red() } else { white() };
+        div()
+            .ml(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(11.))
+            .whitespace_nowrap()
+            .font_features(tnum())
+            .child(format!("{height}p"))
+            .child(div().flex().gap(px(4.)).children((0..4).map(|i| div().w(px(16.)).h(px(5.)).rounded(px(2.5)).bg(if i < steps { color } else { rgb(0x3a3a3e).into() }))))
+            .when(words, |d| d.child(div().text_color(text2()).child(word)))
+            .into_any_element()
+    }
+
+    /// The clip's shape, next to the video.
+    pub fn shape_switch(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(i) = self.info.as_ref().filter(|_| self.mode != Mode::Lossless) else { return div().into_any_element() };
+        let (_, top, bottom) = self.video_inset();
+        // Phone videos are upright already.
+        let (w, h) = if i.rotated { (i.height, i.width) } else { (i.width, i.height) };
+        let full = if (w as f64 / h.max(1) as f64 - 16.0 / 9.0).abs() < 0.02 { "16:9" } else { "Full" };
+        let current = self.settings.adv.crop.clone();
+        div()
+            .absolute()
+            .top(px(top))
+            .bottom(px(bottom))
+            .left(px(34.))
+            .flex()
+            .items_center()
+            .opacity(self.clip_e)
+            .child(
+                div()
+                    .id("shape")
+                    .occlude()
+                    .relative()
+                    .p(px(4.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(panel_face(19.))
+                    .children([("src", full, "The whole picture"), ("11", "1:1", "Square, from the middle"), ("916", "9:16", "Upright for phones, from the middle")].into_iter().map(|(v, l, hint)| {
+                        let on = current == v;
+                        div()
+                            .id(v)
+                            .relative()
+                            .w(px(54.))
+                            .h(px(36.))
+                            .rounded(px(15.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(tx(14.))
+                            .text_color(if on { text() } else { text2() })
+                            .when(on, |d| d.bg(rgb(0x46454b)))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(text()))
+                            .child(l)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.adv.crop = v.into();
+                                this.changed(cx);
+                            }))
+                            .map(tip(hint, &[]))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn timeline(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let bounds = self.probe("timeline");
+        let width = bounds.map(|b| un(b.size.width)).unwrap_or(0.0);
+        let (v0, span) = self.tl_view();
+        // Positions in the visible part. Not clamped: what's outside is cut off.
+        let x_of = |t: f64| ((t - v0) / span) as f32 * width;
+        let lanes_top = RULER_H + STRIP_H + LANES_GAP + 3.0;
+        let total_h = if self.lanes > 0 { lanes_top + self.lanes as f32 * LANE_H - 5.0 } else { RULER_H + STRIP_H };
+
+        let hover = self.hover_tl.filter(|_| self.menu.is_none() && self.drag.is_none()).zip(bounds).map(|(x, b)| x - un(b.origin.x));
+        div()
+            .id("timeline")
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(total_h))
+            .cursor_pointer()
+            .child(self.probe_el("timeline"))
+            .when(width > 0., |el| {
+                el.child(self.ruler(width, v0, span))
+                    .child(
+                        // Everything that scrolls, cut off at the ends.
+                        div()
+                            .absolute()
+                            .top(px(RULER_H))
+                            .left_0()
+                            .right_0()
+                            .h(px(total_h - RULER_H))
+                            .overflow_hidden()
+                            .child(self.film(width, v0, span))
+                            .when(self.lanes > 0, |d| d.child(self.waveforms(lanes_top - RULER_H, v0, span)))
+                            .children(self.segs.iter().enumerate().map(|(i, g)| self.part(i, x_of(g.a), x_of(g.b), g.b - g.a, width, total_h - RULER_H, cx))),
+                    )
+                    .children(self.flags(width, &x_of))
+                    .when_some(hover, |el, x| el.child(div().absolute().top(px(RULER_H)).h(px(total_h - RULER_H)).left(px(x)).w(px(1.)).bg(rgba_white(0x60))))
+                    .when((-1.0..=width + 1.0).contains(&x_of(self.time)), |el| {
+                        el.child(div().absolute().top(px(8.)).h(px(total_h - 8.)).left(px(x_of(self.time) - 1.)).w(px(2.)).rounded(px(1.)).bg(red()))
+                    })
+                    .when_some(hover, |el, x| el.child(self.preview(x, width, v0 + (x / width) as f64 * span, total_h - RULER_H + 8.)))
+            })
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let d = ev.delta.pixel_delta(px(16.));
+                let (dx, dy) = (f32::from(d.x) as f64, f32::from(d.y) as f64);
+                if ev.modifiers.shift || dx.abs() > dy.abs() {
+                    this.pan_timeline(-(if dx != 0.0 { dx } else { dy }) / 400.0);
+                } else if dy != 0.0 {
+                    this.zoom_timeline((-dy / 160.0).clamp(-1.0, 1.0).exp2(), Some(ev.position.x));
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.hover_tl = Some(un(ev.position.x));
+                cx.notify();
+            }))
+            .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                if !*h {
+                    this.hover_tl = None;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.begin_drag(Drag::Timeline, ev.position.x, cx);
+                }),
+            )
+    }
+
+    fn ruler(&self, width: f32, v0: f64, span: f64) -> Div {
+        const STEPS: [f64; 14] = [1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0];
+        let step = STEPS.into_iter().find(|s| (*s / span) as f32 * width >= 90.0).unwrap_or(3600.0);
+        // The active part's start and end are written on the ruler too. Leave them room.
+        let x_of = |t: f64| ((t - v0) / span) as f32 * width;
+        let taken = self.segs.get(self.act).map(|g| (x_of(g.a), x_of(g.b)));
+        let free = move |x: f32| taken.is_none_or(|(a, b)| !(a - 88.0..=a + 20.0).contains(&x) && !(b - 20.0..=b + 88.0).contains(&x));
+        let first = (v0 / step).ceil() as i64;
+        let labels = (first..).map(move |i| i as f64 * step).take_while(move |t| *t <= v0 + span);
+        div().absolute().top_0().left_0().right_0().h(px(RULER_H)).text_size(tx(12.5)).line_height(tx(17.)).text_color(text3()).font_features(tnum()).children(
+            labels.filter(|t| free(x_of(*t))).map(|t| {
+                let x = x_of(t);
+                div()
+                    .absolute()
+                    .top_0()
+                    // Centered on its moment, except at the ends.
+                    .left(px((x - 24.0).clamp(0.0, (width - 48.0).max(0.0))))
+                    .w(px(48.))
+                    .flex()
+                    .map(|d| if x < 24.0 { d } else if x > width - 24.0 { d.justify_end() } else { d.justify_center() })
+                    .child(fmt::short(t))
+            }),
+        )
+    }
+
+    /// Where the active part starts and ends, left and right of it.
+    fn flags(&self, width: f32, x_of: &dyn Fn(f64) -> f32) -> Vec<Div> {
+        const W: f32 = 64.0;
+        let Some(g) = self.segs.get(self.act) else { return Vec::new() };
+        let flag = |x: f32, left: bool, t: f64| {
+            div()
+                .absolute()
+                .top_0()
+                .left(px(x))
+                .w(px(W))
+                .flex()
+                .when(left, |d| d.justify_end())
+                .text_size(tx(12.5))
+                .line_height(tx(17.))
+                .font_features(tnum())
+                .whitespace_nowrap()
+                .child(tenths(t))
+        };
+        let (a, b) = (x_of(g.a), x_of(g.b));
+        let mut v = Vec::new();
+        if (0.0..=width).contains(&a) {
+            v.push(if a >= W { flag(a - W - 4.0, true, g.a) } else { flag(a, false, g.a) });
+        }
+        if (0.0..=width).contains(&b) {
+            // At the right end it goes inside, unless the start is written there already.
+            if width - b >= W {
+                v.push(flag(b + 4.0, false, g.b));
+            } else if a >= W || b - a > 2.0 * W {
+                v.push(flag(b - W, true, g.b));
+            }
+        }
+        v
+    }
+
+    /// Thumbnails, darkened outside the parts.
+    fn film(&self, width: f32, v0: f64, span: f64) -> Div {
+        let n = (width / TILE_W).round().max(1.0) as usize;
+        let tile = width / n as f32;
+        let x_of = |t: f64| ((t - v0) / span) as f32 * width;
+        let mut sorted = self.segs.clone();
+        sorted.sort_by(|a, b| a.a.total_cmp(&b.a));
+        // The gaps reach under the handles, so nothing bright shows behind their round corners.
+        let mut gaps = Vec::new();
+        let mut from = 0.0;
+        for g in &sorted {
+            let (a, b) = (x_of(g.a), x_of(g.b));
+            if a + HANDLE_W > from {
+                gaps.push((from, a + HANDLE_W));
+            }
+            from = f32::max(from, b - HANDLE_W);
+        }
+        gaps.push((from, width));
+        let dots: Vec<f64> = if self.mode == Mode::Lossless && self.keyframes.len() < 2 * width as usize { self.keyframes.clone() } else { Vec::new() };
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(STRIP_H))
+            .overflow_hidden()
+            .flex()
+            .children((0..n).map(|i| {
+                let t = v0 + (i as f64 + 0.5) / n as f64 * span;
+                let round = |d: Div| d.when(i == 0, |d| d.rounded_l(px(13.))).when(i == n - 1, |d| d.rounded_r(px(13.)));
+                round(div().w(px(tile)).h_full().flex_none().bg(rgb(0x17171a))).when_some(fmt::nearest(&self.thumbs, t), |d, th| {
+                    let pic = img(PathBuf::from(&th.path)).size_full().object_fit(ObjectFit::Cover);
+                    d.child(pic.when(i == 0, |d| d.rounded_l(px(13.))).when(i == n - 1, |d| d.rounded_r(px(13.))))
+                })
+            }))
+            .children(gaps.into_iter().map(|(a, b)| {
+                let (a, b) = (a.clamp(0.0, width), b.clamp(0.0, width));
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(a))
+                    .w(px((b - a).max(0.0)))
+                    .when(a <= 0.0, |d| d.rounded_l(px(13.)))
+                    .when(b >= width, |d| d.rounded_r(px(13.)))
+                    .bg(dim())
+            }))
+            // Where an unchanged video can be joined.
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |b, _, window, _| {
+                        let w = f32::from(b.size.width);
+                        for t in dots.iter().filter(|t| (v0..=v0 + span).contains(t)) {
+                            let x = b.origin.x + raw(((*t - v0) / span) as f32 * w - 1.);
+                            window.paint_quad(fill(Bounds::new(point(x, b.origin.y), size(raw(2.), raw(4.))), white().opacity(0.6)));
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+    }
+
+    fn waveforms(&self, top: f32, v0: f64, span: f64) -> Div {
+        let picked = self.settings.adv.picked_tracks(self.audio_track_count());
+        let d = self.duration.max(0.001);
+        div().absolute().top(px(top)).left_0().right_0().children((0..self.lanes).map(|i| {
+            let color = if picked.contains(&i) { rgb(0x8d8c94) } else { rgb(0x39393d) };
+            let wave = self.waves.get(i).cloned().unwrap_or_default();
+            div().absolute().top(px(i as f32 * LANE_H)).left_0().right_0().h(px(LANE_H - 5.)).rounded(px(7.)).bg(rgb(0x141416)).child(
+                canvas(
+                    |_, _, _| {},
+                    move |b, _, window, _| {
+                        if wave.is_empty() {
+                            return;
+                        }
+                        let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+                        let n = (w / 3.) as usize;
+                        let bin = |x: usize| ((v0 + x as f64 / n as f64 * span) / d * wave.len() as f64) as usize;
+                        for x in 0..n {
+                            // The loudest moment each bar covers, so short sounds don't vanish.
+                            let (from, to) = (bin(x), bin(x + 1));
+                            let v = wave.get(from..to.max(from + 1).min(wave.len())).and_then(|s| s.iter().max()).copied().unwrap_or(0);
+                            let bar = (v as f32 / 255. * (h - 2.)).max(1.);
+                            let at = point(b.origin.x + raw(x as f32 * 3.), b.origin.y + raw((h - bar) / 2.));
+                            window.paint_quad(fill(Bounds::new(at, size(raw(2.), raw(bar))), color));
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+        }))
+    }
+
+    /// One part of the clip: drag its ends, its middle, or click it to go there.
+    #[allow(clippy::too_many_arguments)]
+    fn part(&self, i: usize, a: f32, b: f32, secs: f64, width: f32, height: f32, cx: &mut Context<Self>) -> Div {
+        let active = i == self.act;
+        let many = self.segs.len() > 1;
+        let edge = if active { white() } else { rgb(0x8f8e96).into() };
+        let w = (b - a).max(2. * HANDLE_W + 2.);
+        let handle = |end: bool| {
+            div()
+                .id(("edge", i * 2 + end as usize))
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(HANDLE_W))
+                .when(!end, |d| d.left_0().rounded_l(px(13.)))
+                .when(end, |d| d.right_0().rounded_r(px(13.)))
+                .bg(edge)
+                .cursor(gpui::CursorStyle::ResizeLeftRight)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(2.)).h(px(20.)).rounded(px(1.)).bg(btn()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.begin_drag(Drag::Edge { seg: i, end }, ev.position.x, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+        };
+        // Stays in view when the start of the part is scrolled out.
+        let shift = (-a).clamp(0., (w - 130.).max(0.));
+        let label = if w > 112. { Some(format!("{} · {secs:.1} s", i + 1)) } else if w > 52. { Some(format!("{}", i + 1)) } else { None };
+        let remove = many && active && w > 130.;
+        div()
+            .absolute()
+            .top_0()
+            .left(px(a))
+            .w(px(w))
+            .h(px(height))
+            // The stretch of sound it covers.
+            .when(self.lanes > 0, |d| d.child(div().absolute().top(px(STRIP_H + LANES_GAP + 3.)).bottom_0().left_0().right_0().rounded(px(7.)).bg(rgba_white(0x12))))
+            .child(
+                div()
+                    .id(("part", i))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(STRIP_H))
+                    .rounded(px(13.))
+                    .border_2()
+                    .border_color(edge)
+                    .cursor(gpui::CursorStyle::OpenHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.begin_drag(Drag::Move { seg: i, from: 0., grab: 0., moved: false }, ev.position.x, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .when_some(label.filter(|_| a < width && b > 0.), |d, l| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(shift + 16.))
+                                .bottom(px(5.))
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded(px(8.))
+                                .bg(tag_bg())
+                                .text_size(tx(12.5))
+                                .font_features(tnum())
+                                .whitespace_nowrap()
+                                .child(l),
+                        )
+                    }),
+            )
+            .child(div().absolute().top_0().left_0().right_0().h(px(STRIP_H)).child(handle(false)).child(handle(true)))
+            .when(remove, |d| d.child(self.remove_part(i, cx).absolute().top(px(5.)).right(px(HANDLE_W + 5.))))
+    }
+
+    fn remove_part(&self, i: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id(("part-x", i))
+            .size(px(22.))
+            .rounded(px(8.))
+            .bg(tag_bg())
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(red()))
+            .child(icon("x", 15., text()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.delete_segment(i);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .map(tip("Remove this part", &["Del"]))
+    }
+}
