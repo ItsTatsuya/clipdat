@@ -1,0 +1,4 @@
+# GPUI needs MSVC. Pinning it here makes plain `cargo build` and rust-analyzer use the same toolchain as
+# the scripts, so target/ doesn't hold a second (GNU) copy of every dependency.
+[toolchain]
+channel = "stable-x86_64-pc-windows-msvc"

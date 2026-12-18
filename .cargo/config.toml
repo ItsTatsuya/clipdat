@@ -2,3 +2,5 @@
 # Visual C++ Redistributable (VCRUNTIME140.dll) on the user's machine.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+# LLVM's linker, shipped with rustup: faster than MSVC link.exe.
+linker = "rust-lld.exe"
