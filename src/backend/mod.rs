@@ -2,6 +2,7 @@
 //! Runs on a tokio runtime; talks to the GPUI app through `Event`s on a channel.
 
 pub mod export;
+pub mod layout;
 pub mod gpu;
 pub mod instance;
 pub mod media;

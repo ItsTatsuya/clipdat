@@ -45,6 +45,7 @@ There are no upload sites, no re-encoding guesswork, and no 400 MB files to trim
 - **Keep last 15 s / 30 s / 1 min** buttons for instant replays, where the good part is at the end.
 - **A waveform for every audio track.** Tick the ones that go into the clip: the full mix, just the game, game + mic… each with its own volume. You hear the result while you edit, and Clipdat remembers it per recorder.
 - **16:9, 1:1 or 9:16** with one click, shown on the video.
+- **HUD layouts** for upright and square clips: the gameplay fills the clip, or fits in it over a blurred copy of itself or a colour, with the kill feed, scoreboard, minimap or facecam cut out of the recording and placed on top. Every part can have rounded corners, a border, a shadow and see-through. A part the game draws at an angle can be turned and slanted to match and comes out straight; a round or odd-shaped one can be traced round (point by point or freehand) so only it shows; and any part can be turned or slanted on the clip. Make a layout once per game and pick it from **HUD** next to the shape buttons; it fits every recording of the same shape, at any resolution. Layouts can be copied and pasted to share them.
 - **Multiple parts** per video. Export them joined into one clip, or as separate files.
 - Mark the start and end with **I** / **O** while the video plays, and nudge frame by frame with **,** and **.**
 
@@ -95,7 +96,7 @@ There's also a **portable zip** if you'd rather not install anything. Extract it
 | `M` | Mute | | `Ctrl+E` | Export |
 | `F` | Fullscreen (or double-click) | | `+` `-` `0` | Zoom the timeline / show all |
 | `Ctrl+O` | Open file | | `Ctrl+,` | Settings |
-| `Esc` | Undo a drag, close, go back | | | |
+| `I` | Details of the video (`Ctrl+I` while clipping) | | `Esc` | Undo a drag, close, go back |
 
 You can also drop a file onto the window, drag the video to move the window, and scroll over the video to change the volume.
 

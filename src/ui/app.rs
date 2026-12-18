@@ -316,6 +316,9 @@ pub struct Clipdat {
     tl_view: (f64, f64),
     /// The same, gliding after it.
     tl_glide: (Glide, Glide),
+    /// The user moved the zoomed timeline away from the playhead: playback doesn't pull it back
+    /// until the playhead comes into view again (or they seek).
+    tl_free: bool,
     /// Clip the last seconds of the recording as soon as it has loaded.
     clip_after_load: Option<f64>,
     /// How many waveforms the dock shows, and its height with them.
@@ -444,6 +447,11 @@ pub struct Clipdat {
     /// ffprobe couldn't read it.
     unreadable: bool,
     pub cmd_copied: Option<Instant>,
+    /// The details panel (see `details.rs`).
+    pub details: super::details::State,
+    /// The layout editor and the list of layouts (see `layout_view.rs`).
+    pub editor: Option<super::layout_view::Editor>,
+    pub layout_menu: bool,
 }
 
 fn unix_now() -> u64 {
@@ -576,6 +584,7 @@ impl Clipdat {
             need_task: None,
             tl_view: (0.0, 0.0),
             tl_glide: (Glide::new(0.0, 180), Glide::new(0.0, 180)),
+            tl_free: false,
             clip_after_load: None,
             lanes: 0,
             dock_h: DOCK_H,
@@ -661,6 +670,9 @@ impl Clipdat {
             file_loaded: false,
             unreadable: false,
             cmd_copied: None,
+            details: Default::default(),
+            editor: None,
+            layout_menu: false,
         };
 
         if let Some(e) = startup_error {
@@ -871,6 +883,8 @@ impl Clipdat {
             && !(self.sheet_open || self.sheet_e > 0.0)
             && self.menu.is_none()
             && self.menu_out.is_none()
+            // Over the layout editor, the clock would show through.
+            && self.editor.is_none()
             && self.drag.is_none()
             && self.drag_e <= 0.0
             && !self.dropping;
@@ -1635,6 +1649,7 @@ impl Clipdat {
     pub fn seek(&mut self, t: f64, exact: bool) {
         let t = t.clamp(0.0, if self.duration > 0.0 { self.duration } else { t.max(0.0) });
         self.time = t;
+        self.tl_free = false;
         self.mpv_cmd(vec![json!("seek"), json!(t), json!(if exact { "absolute+exact" } else { "absolute+keyframes" })]);
     }
 
@@ -1748,7 +1763,15 @@ impl Clipdat {
         }
         let rect = self.info.as_ref().filter(|_| self.clip_on && !matches!(self.mode, Mode::Lossless | Mode::Audio)).and_then(|i| {
             let (w, h) = if i.rotated { (i.height, i.width) } else { (i.width, i.height) };
-            let (x, y, w, h) = export::crop_rect(&self.settings.adv.crop, w, h)?;
+            // A layout shows its gameplay: the rest is seen in its editor.
+            let (x, y, w, h) = match &self.settings.adv.layout {
+                Some(l) => {
+                    let r = l.main.from;
+                    let (fw, fh) = (w as f64, h as f64);
+                    ((r.x * fw) as u32, (r.y * fh) as u32, ((r.w * fw) as u32).max(2), ((r.h * fh) as u32).max(2))
+                }
+                None => export::crop_rect(&self.settings.adv.crop, w, h)?,
+            };
             // mpv crops before it turns the picture.
             Some(if i.rotated { (y, x, h, w) } else { (x, y, w, h) })
         });
@@ -1822,6 +1845,9 @@ impl Clipdat {
         // Tracks used by a graph can't be selected, so always drop the graph first.
         if matches!(self.listening, Listen::Graph(_)) {
             self.mpv_set("lavfi-complex", json!(""));
+            // mpv drops the track when the graph goes, but `aid` keeps its old value: asking for
+            // that same track again would change nothing and leave it silent.
+            self.mpv_set("aid", json!("no"));
         }
         match &want {
             Listen::Auto => self.mpv_set("aid", json!("auto")),
@@ -2094,6 +2120,7 @@ impl Clipdat {
         let t = at.map_or(self.time.clamp(v0, v0 + span), |x| v0 + self.frac("timeline", x) * span);
         let new = span * factor;
         self.set_tl_view(t - (t - v0) / span * new, new);
+        self.tl_free |= at.is_some();
     }
 
     /// The zoom as a share of what's possible: 0 shows everything, 1 the closest view.
@@ -2107,15 +2134,18 @@ impl Clipdat {
         let span = self.duration / (share * max).exp();
         // Around the playhead, kept in the middle where possible.
         self.set_tl_view(self.time - span / 2.0, span);
+        self.tl_free = false;
     }
 
     pub fn pan_timeline(&mut self, share: f64) {
         let (v0, span) = self.tl_target();
         self.set_tl_view(v0 + span * share, span);
+        self.tl_free = true;
     }
 
     pub fn fit_timeline(&mut self) {
         self.tl_view = (0.0, 0.0);
+        self.tl_free = false;
     }
 
     fn tl_time(&self, x: Pixels) -> f64 {
@@ -2123,10 +2153,16 @@ impl Clipdat {
         v0 + self.frac("timeline", x) * span
     }
 
-    /// Turns the page when playback runs out of the visible part.
+    /// Turns the page when playback runs out of the visible part. Not while the user is moving
+    /// the view, nor after they moved it elsewhere: that would yank it back on every frame.
     fn follow_playhead(&mut self) {
         let (v0, span) = self.tl_target();
-        if !self.paused && self.tl_zoomed() && (self.time < v0 || self.time > v0 + span) {
+        let in_view = (v0..=v0 + span).contains(&self.time);
+        if self.tl_free || matches!(self.drag, Some(Drag::Pan { .. } | Drag::Zoom)) {
+            self.tl_free &= !in_view;
+            return;
+        }
+        if !self.paused && self.tl_zoomed() && !in_view {
             self.set_tl_view(self.time - span * 0.05, span);
         }
     }
@@ -2616,6 +2652,7 @@ impl Clipdat {
             Drag::Pan { grab } => {
                 let span = self.tl_target().1;
                 self.set_tl_view(self.frac("tl-nav", x) * dur - grab, span);
+                self.tl_free = true;
             }
             Drag::TrackVolume(i) => {
                 // Snaps to whole decibels, so the middle is exactly "unchanged".
@@ -2670,6 +2707,10 @@ impl Clipdat {
         let ctrl = ev.keystroke.modifiers.control;
         let shift = ev.keystroke.modifiers.shift;
         self.wake(cx);
+        if k == "escape" && self.editor.is_some() {
+            self.editor_escape(window, cx);
+            return;
+        }
         if k == "escape" {
             if self.drag.is_some() {
                 self.cancel_drag(cx);
@@ -2677,6 +2718,10 @@ impl Clipdat {
                 self.close_menu();
             } else if self.settings_open {
                 self.settings_open = false;
+            } else if self.layout_menu {
+                self.layout_menu = false;
+            } else if self.details.open {
+                self.toggle_details(cx);
             } else if self.sheet_open {
                 self.sheet_open = false;
             } else if self.clip_on {
@@ -2705,6 +2750,9 @@ impl Clipdat {
             }
             return;
         }
+        if self.editor.is_some() && self.editor_key(k, cx) {
+            return;
+        }
         if self.settings_open || self.path.is_none() {
             return;
         }
@@ -2716,6 +2764,8 @@ impl Clipdat {
             "p" if shift && !ctrl && !self.clip_on => self.play_queued(-1, window, cx),
             "space" => self.toggle_pause(),
             "c" if !ctrl => self.set_clip_mode(!self.clip_on),
+            // While clipping, plain I marks the start.
+            "i" if ctrl || (!self.clip_on && !shift) => self.toggle_details(cx),
             "i" if self.clip_on && shift => self.go_to_part(false),
             "o" if self.clip_on && shift => self.go_to_part(true),
             "i" if self.clip_on => self.set_in(),

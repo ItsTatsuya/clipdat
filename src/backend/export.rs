@@ -65,6 +65,10 @@ pub struct Adv {
     pub keep_meta: bool,
     pub hwdec: bool,
     pub extra: String,
+    /// A clip made of several parts of the picture (see `layout.rs`). `crop` is its shape then.
+    /// Not saved: the settings keep which one of the library is in use.
+    #[serde(skip)]
+    pub layout: Option<super::layout::Layout>,
 }
 
 impl Default for Adv {
@@ -106,6 +110,7 @@ impl Default for Adv {
             keep_meta: false,
             hwdec: true,
             extra: String::new(),
+            layout: None,
         }
     }
 }
@@ -566,13 +571,22 @@ fn out_fps(req: &ExportReq) -> f64 {
     new_fps(req).unwrap_or(req.src_fps.max(1.0))
 }
 
+/// The layout the clip is made with. Phone videos (stored sideways) can't have one: they're
+/// upright already.
+pub fn layout_of(req: &ExportReq) -> Option<&super::layout::Layout> {
+    req.adv.layout.as_ref().filter(|_| !req.src_rotated && matches!(req.mode.as_str(), "size" | "quality"))
+}
+
 /// Arguments up to and including the input, and the picture filters for it.
 fn decode_args(req: &ExportReq, seg: [f64; 2]) -> (Vec<String>, Vec<String>) {
     let a = &req.adv;
     let mut args = global_args();
     // Rotated sources keep their display matrix (no autorotate below), so the shape the viewer
     // picked has to be cut out of the sideways frame.
-    let crop = if req.src_rotated {
+    let layout = layout_of(req);
+    let crop = if layout.is_some() {
+        None
+    } else if req.src_rotated {
         crop_rect(&a.crop, req.src_height, req.src_width).map(|(x, y, w, h)| (y, x, h, w))
     } else {
         crop_rect(&a.crop, req.src_width, req.src_height)
@@ -581,7 +595,7 @@ fn decode_args(req: &ExportReq, seg: [f64; 2]) -> (Vec<String>, Vec<String>) {
     let tonemap = a.hdr == "tonemap" && req.src_hdr;
     // A range change needs a conversion that CUDA frames can't do (scale_cuda has no range option),
     // so it goes through the CPU path like the other filters.
-    let cpu_filters = crop.is_some() || tonemap || a.sharpen > 0.0 || a.range != "auto";
+    let cpu_filters = crop.is_some() || layout.is_some() || tonemap || a.sharpen > 0.0 || a.range != "auto";
     let gpu_frames = a.hwdec && !cpu_filters;
     if a.hwdec {
         args.extend([s("-hwaccel"), s("cuda")]);
@@ -611,7 +625,9 @@ fn decode_args(req: &ExportReq, seg: [f64; 2]) -> (Vec<String>, Vec<String>) {
             vf.push(f);
         }
     } else {
-        if let Some((x, y, w, h)) = crop {
+        if let Some(l) = layout {
+            vf.push(l.graph(req.src_width, req.src_height).0);
+        } else if let Some((x, y, w, h)) = crop {
             vf.push(format!("crop={w}:{h}:{x}:{y}"));
         }
         if tonemap {
@@ -1392,7 +1408,7 @@ async fn best_rung(
     b: (u32, u32),
 ) -> Result<(u32, u32)> {
     // The picture would have to be turned or tone mapped like the export's to be compared.
-    if req.src_rotated || (req.adv.hdr == "tonemap" && req.src_hdr) || req.src_height == 0 {
+    if req.src_rotated || (req.adv.hdr == "tonemap" && req.src_hdr) || req.src_height == 0 || layout_of(req).is_some() {
         return Ok(a);
     }
     let crop = crop_rect(&req.adv.crop, req.src_width, req.src_height);
@@ -2064,6 +2080,51 @@ mod tests {
     async fn run_audio(req: &ExportReq) -> Result<Vec<String>> {
         let (_tx, rx) = watch::channel(false);
         run_job(1, req, rx, &|_| {}).await.map(|(files, _)| files)
+    }
+
+    /// A layout with every kind of part, fit to size and in best quality, joined from two parts.
+    #[tokio::test]
+    async fn layouts_export() {
+        use crate::backend::layout::{Back, Layout, Piece, Rect, Style};
+        let dir = std::env::temp_dir().join(format!("clipdat-layout-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let src = dir.join("src.mp4").to_string_lossy().into_owned();
+        let ok = sidecar_cmd("ffmpeg").unwrap()
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=2560x1440:rate=60:duration=6",
+                "-f", "lavfi", "-i", "sine=f=440:d=6", "-c:v", "h264_nvenc", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", &src])
+            .status().await.unwrap().success();
+        assert!(ok, "making the sample");
+        let info = crate::backend::media::probe(&src).await.unwrap();
+        let mut l = Layout::new("916", info.aspect);
+        l.fit_main();
+        l.back = Back::Blur;
+        let fancy = Style { radius: 30.0, border: 8.0, border_color: 0xffffff, shadow: 24.0, opacity: 0.9 };
+        l.pieces.push(Piece { name: "Kill feed".into(), from: Rect::new(0.78, 0.04, 0.2, 0.11), to: Rect::new(0.1, 0.06, 0.8, 0.0), style: fancy, ..Piece::default() });
+        l.pieces.push(Piece { name: "Minimap".into(), from: Rect::new(0.01, 0.75, 0.12, 0.21), to: Rect::new(0.3, 0.7, 0.4, 0.0), style: Style::default(), ..Piece::default() });
+        // Turned and slanted both ways, traced, with a border and a shadow.
+        l.pieces.push(Piece {
+            name: "Health".into(),
+            from: Rect::new(0.4, 0.4, 0.15, 0.06),
+            to: Rect::new(0.2, 0.85, 0.5, 0.0),
+            style: fancy,
+            rot: -8.0,
+            skew: 12.0,
+            out_rot: 6.0,
+            out_skew: -10.0,
+            mask: vec![[0.0, 0.0], [1.0, 0.1], [0.9, 1.0], [0.05, 0.8]],
+        });
+        for (mode, name) in [("size", "lay-size"), ("quality", "lay-q")] {
+            let mut req = audio_req(&src, &info, &dir, "mp3", vec![[0.5, 2.5], [3.0, 5.0]]);
+            (req.mode, req.name, req.height, req.fps, req.video_kbps) = (mode.into(), name.into(), 1080, 60.0, 6000);
+            req.adv = Adv { crop: "916".into(), layout: Some(l.clone()), ..Adv::default() };
+            let (_tx, rx) = watch::channel(false);
+            let (files, _) = run_job(77, &req, rx, &|_| {}).await.unwrap_or_else(|e| panic!("{mode}: {e}"));
+            let out = crate::backend::media::probe(&files[0]).await.unwrap();
+            assert_eq!((out.width, out.height), (608, 1080), "{mode}");
+            assert!((out.duration - 4.0).abs() < 0.2, "{mode}: {}", out.duration);
+            assert!(std::fs::metadata(&files[0]).unwrap().len() <= 20_000_000);
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]

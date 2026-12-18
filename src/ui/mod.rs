@@ -1,7 +1,10 @@
 pub mod anim;
 pub mod app;
+mod details;
 mod dock;
 mod home;
+mod layout_paint;
+mod layout_view;
 pub mod icons;
 pub mod live;
 pub mod still;

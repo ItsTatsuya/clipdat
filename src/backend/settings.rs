@@ -120,6 +120,9 @@ pub struct Settings {
     pub presets: Vec<Preset>,
     pub positions: BTreeMap<String, f64>,
     pub counters: BTreeMap<String, u32>,
+    /// Clips made of several parts of the picture (see `layout.rs`), and the one in use.
+    pub layouts: Vec<crate::backend::layout::Layout>,
+    pub layout_id: Option<u64>,
 }
 
 impl Default for Settings {
@@ -162,6 +165,8 @@ impl Default for Settings {
             presets: Vec::new(),
             positions: BTreeMap::new(),
             counters: BTreeMap::new(),
+            layouts: Vec::new(),
+            layout_id: None,
         }
     }
 }
@@ -229,6 +234,7 @@ impl Settings {
             output_dir: old.output_dir,
             audio_picks: old.audio_picks,
             presets: old.presets,
+            layouts: old.layouts,
             positions: old.positions,
             counters: old.counters,
             volume: old.volume,

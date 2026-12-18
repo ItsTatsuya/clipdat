@@ -469,6 +469,7 @@ impl Clipdat {
             ("Next video", &["Shift", "N"]),
             ("Previous video", &["Shift", "P"]),
             ("Fullscreen", &["F"]),
+            ("Details of the video", &["I"]),
         ];
         let clipping: &Keys = &[
             ("Clip mode on or off", &["C"]),
@@ -482,6 +483,7 @@ impl Clipdat {
             ("Move along the zoomed timeline", &["Shift", "Scroll"]),
             ("Options", &["E"]),
             ("Export", &["Ctrl", "E"]),
+            ("Details of the video", &["Ctrl", "I"]),
         ];
         let app: &Keys = &[("Open a file", &["Ctrl", "O"]), ("Settings", &["Ctrl", ","]), ("Undo a drag, close, go back", &["Esc"])];
         let list = |title: &'static str, keys: &Keys| {

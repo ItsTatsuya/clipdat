@@ -63,6 +63,7 @@ impl Render for Clipdat {
         self.layout_dock(window);
         self.sync_room(window, cx);
         self.sync_audio();
+        self.sync_layout();
         self.sync_crop();
         self.sync_need(cx);
         self.sync_waves(cx);
@@ -125,6 +126,7 @@ impl Render for Clipdat {
             .when(home > 0.001, |d| d.child(self.home(window, cx)))
             .child(self.titlebar(window, cx))
             .when(has && e > 0.001, |d| d.child(self.shape_switch(cx)))
+            .when(has && e > 0.5 && self.layout_menu && self.editor.is_none(), |d| d.child(self.layout_menu(cx)))
             .when(home < 0.999 && e < 0.999 && (has || self.info.is_some()), |d| d.child(self.osc(window, cx)))
             .when(has && e > 0.001, |d| {
                 d.child(
@@ -140,9 +142,11 @@ impl Render for Clipdat {
             })
             .child(self.job_cards(cx))
             .when(has && self.sheet_e > 0.001, |d| d.child(self.options(window, cx)))
+            .when(has && self.details.open && !self.settings_open, |d| d.child(self.details_panel(cx)))
             .when_some(self.osd.clone(), |d, (t, at)| d.child(self.osd_label(t, at)))
             .child(self.toast_list())
             .when(self.settings_e > 0.001, |d| d.child(self.settings_modal(cx)))
+            .when(has && self.editor.is_some(), |d| d.child(self.layout_editor(window, cx)))
             .when(!window.is_fullscreen(), |d| d.child(self.captions(window)))
             .children(menus);
         if self.glides.borrow_mut().end_frame() {

@@ -313,8 +313,9 @@ impl Clipdat {
         // Phone videos are upright already.
         let (w, h) = if i.rotated { (i.height, i.width) } else { (i.width, i.height) };
         let full = if (w as f64 / h.max(1) as f64 - 16.0 / 9.0).abs() < 0.02 { "16:9" } else { "Full" };
-        let current = self.settings.adv.crop.clone();
-        let at = ["src", "11", "916"].iter().position(|v| *v == current).map(|i| 4. + i as f32 * 38.);
+        // A layout is a shape of its own here.
+        let current = if self.settings.adv.layout.is_some() { "hud".to_string() } else { self.settings.adv.crop.clone() };
+        let at = ["src", "11", "916", "hud"].iter().position(|v| *v == current).map(|i| 4. + i as f32 * 38.);
         let at = at.map(|y| self.glide("shape-at", y, y, 190));
         div()
             .absolute()
@@ -335,7 +336,14 @@ impl Clipdat {
                     .gap(px(2.))
                     .children(panel_face(19.))
                     .when_some(at, |d, y| d.child(div().absolute().top(px(y)).left(px(4.)).w(px(54.)).h(px(36.)).rounded(px(15.)).bg(rgb(0x46454b))))
-                    .children([("src", full, "The whole picture"), ("11", "1:1", "Square, from the middle"), ("916", "9:16", "Upright for phones, from the middle")].into_iter().map(|(v, l, hint)| {
+                    .children([
+                        ("src", full, "The whole picture"),
+                        ("11", "1:1", "Square, from the middle"),
+                        ("916", "9:16", "Upright for phones, from the middle"),
+                        ("hud", "HUD", "Layouts: the gameplay with the kill feed, scoreboard or minimap placed on top"),
+                    ]
+                    .into_iter()
+                    .map(|(v, l, hint)| {
                         let on = (current == v) as u8 as f32;
                         let on = self.glide(SharedString::from(format!("shape-{v}")), on, on, 160);
                         div()
@@ -353,6 +361,14 @@ impl Clipdat {
                             .hover(|s| s.text_color(text()))
                             .child(l)
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if v == "hud" {
+                                    this.layout_menu = !this.layout_menu;
+                                    cx.notify();
+                                    return;
+                                }
+                                this.layout_menu = false;
+                                this.settings.layout_id = None;
+                                this.settings.adv.layout = None;
                                 this.settings.adv.crop = v.into();
                                 this.changed(cx);
                             }))
