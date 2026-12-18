@@ -22,6 +22,9 @@ fn body(name: &str) -> Option<&'static str> {
         "minus" => r#"<path d="M4.5 12h15"/>"#,
         "play" => r#"<path class="f" d="M7 5.6c0-1.3 1.4-2.1 2.5-1.4l9.6 6.4c1 .7 1 2.1 0 2.8l-9.6 6.4C8.4 20.5 7 19.7 7 18.400z"/>"#,
         "pause" => r#"<rect class="f" x="6" y="4.5" width="4.4" height="15" rx="1.6"/><rect class="f d" x="13.6" y="4.5" width="4.4" height="15" rx="1.6"/>"#,
+        "prev" => r#"<path class="f" d="M19 7v10c0 1.2-1.3 1.9-2.3 1.200l-7-5c-.8-.6-.8-1.8 0-2.400l7-5C17.7 5.1 19 5.8 19 7z"/><path d="M6 6v12" stroke-width="2"/>"#,
+        "next" => r#"<path class="f" d="M5 7v10c0 1.2 1.3 1.900 2.300 1.200l7-5c.8-.6.8-1.8 0-2.400l-7-5C6.3 5.1 5 5.8 5 7z"/><path d="M18 6v12" stroke-width="2"/>"#,
+        "list" => r#"<path class="d" d="M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01" stroke-width="2.4"/><path d="M9 6.500h10.500M9 12h10.500M9 17.500h10.500"/>"#,
         "stepb" => r#"<path class="f d" d="M19 7v10c0 1.2-1.3 1.9-2.3 1.200l-7-5c-.8-.6-.8-1.8 0-2.400l7-5C17.7 5.1 19 5.8 19 7z"/><path d="M5.5 6v12"/>"#,
         "stepf" => r#"<path class="f d" d="M5 7v10c0 1.2 1.3 1.9 2.3 1.200l7-5c.8-.6.8-1.8 0-2.400l-7-5C6.3 5.1 5 5.8 5 7z"/><path d="M18.5 6v12"/>"#,
         "in" => r#"<path class="d" d="M9.5 4H8a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h1.5"/><path d="M20 12h-9M14.5 8.5 11 12l3.5 3.5"/>"#,
@@ -43,6 +46,7 @@ fn body(name: &str) -> Option<&'static str> {
         "stop" => r#"<rect class="f" x="6" y="6" width="12" height="12" rx="3"/>"#,
         "min" => r#"<path d="M5 12h14" stroke-width="1.3"/>"#,
         "max" => r#"<rect x="5.5" y="5.5" width="13" height="13" rx="3" stroke-width="1.3"/>"#,
+        "restore" => r#"<rect x="5.5" y="8.5" width="10" height="10" rx="2.5" stroke-width="1.3"/><path d="M9 5.5h6.5a3 3 0 0 1 3 3V15" stroke-width="1.3"/>"#,
         "close" => r#"<path d="M6 6l12 12M18 6L6 18" stroke-width="1.3"/>"#,
         // Brand mark (assets/brand/mark.svg): a play button, and the playhead that cuts it in its own colour.
         "logo" => r#"<path d="M3.8 2.9 L7.2 4.64 L7.2 19.36 L3.8 21.1 Z M14.3 8.27 L21.6 12 L14.3 15.73 Z" fill="white" stroke-width="1.6"/>"#,

@@ -4,7 +4,7 @@ use gpui::{div, prelude::*, rgb, AnyElement, Context, Div, MouseButton, SharedSt
 
 use super::{
     anim::mix,
-    app::{Clipdat, Opt, SettingsTab, Updater},
+    app::{Clipdat, Opt, SettingsTab, Updater, TITLEBAR_H},
     dock::SIZES,
     theme::*,
     widgets::*,
@@ -85,6 +85,9 @@ impl Clipdat {
             .items_center()
             .justify_center()
             .p(px(20.))
+            // Clear of the title bar: the window's buttons are drawn above this, and in a short
+            // window Close would otherwise sit right on this panel's own close button.
+            .pt(px(TITLEBAR_H))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -232,6 +235,7 @@ impl Clipdat {
                         t.settings.repeat = v;
                         t.apply_settings();
                     })),
+                    row("Then play the next video", "From the same folder, or the files you opened together", self.switch("play-next", s.play_next, cx, |t, v| t.settings.play_next = v)),
                 ],
             ))
             .child(group(
@@ -293,6 +297,7 @@ impl Clipdat {
         let mut targets: Vec<((Mode, f64), Opt)> = limits.into_iter().map(|m| ((Mode::Size, m), Opt::new(format!("{m} MB")))).collect();
         targets.push(((Mode::Quality, 0.0), Opt::new("Best quality").desc("As big as it needs to be")));
         targets.push(((Mode::Lossless, 0.0), Opt::new("Original").desc("Not compressed at all")));
+        targets.push(((Mode::Audio, 0.0), Opt::new("Audio only").desc("Just the sound, as MP3, M4A, WAV or FLAC")));
         let target = (s.default_mode, if s.default_mode == Mode::Size { s.default_limit } else { 0.0 });
         div()
             .child(group(
@@ -461,6 +466,8 @@ impl Clipdat {
             ("Start or end", &["Home", "End"]),
             ("Volume", &["↑", "↓"]),
             ("Mute", &["M"]),
+            ("Next video", &["Shift", "N"]),
+            ("Previous video", &["Shift", "P"]),
             ("Fullscreen", &["F"]),
         ];
         let clipping: &Keys = &[

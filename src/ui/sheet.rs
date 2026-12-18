@@ -32,6 +32,7 @@ impl Clipdat {
         let bottom = GAP + 64. + 14.;
         let room = un(window.viewport_size().height) - TITLEBAR_H - bottom;
         let lossless = self.mode == Mode::Lossless;
+        let audio_only = self.mode == Mode::Audio;
         let advanced = self.advanced(cx);
         div()
             .id("options")
@@ -67,7 +68,8 @@ impl Clipdat {
                     .flex()
                     .flex_col()
                     .gap(px(16.))
-                    .when(!lossless, |d| d.child(self.format_section(cx)))
+                    .when(!lossless && !audio_only, |d| d.child(self.format_section(cx)))
+                    .when(audio_only, |d| d.child(self.audio_format_section(cx)))
                     .when(lossless, |d| d.child(note("check", text2(), "The recording as it is: same quality, done in seconds. The format can't be changed")))
                     .when(self.mode == Mode::Size, |d| d.child(self.size_overrides(cx)))
                     .when(self.mode == Mode::Quality, |d| d.child(self.quality_overrides(cx)))
@@ -86,7 +88,7 @@ impl Clipdat {
                         div()
                             .child(section_title("File name"))
                             .child(text_box(&self.name_input))
-                            .child(div().mt(px(6.)).text_size(tx(13.)).text_color(text3()).child(format!("{}.mp4", self.default_name(cx)))),
+                            .child(div().mt(px(6.)).text_size(tx(13.)).text_color(text3()).child(format!("{}.{}", self.default_name(cx), export::extension(&self.build_request(cx))))),
                     )
                     .when(self.mode == Mode::Size, |d| {
                         d.child(
@@ -106,6 +108,27 @@ impl Clipdat {
                     )
                     .child(advanced)),
             )
+    }
+
+    /// The file an audio-only export makes.
+    fn audio_format_section(&self, cx: &mut Context<Self>) -> Div {
+        let picked: &'static str = export::AUDIO_FORMATS.iter().map(|f| f.0).find(|f| *f == self.settings.adv.audio_format).unwrap_or("mp3");
+        div()
+            .child(section_title("Format"))
+            .child(self.seg(
+                "audio-format",
+                picked,
+                export::AUDIO_FORMATS.iter().map(|f| (f.0, f.1.to_uppercase().into(), false)).collect(),
+                true,
+                cx,
+                |this, v: &'static str| this.settings.adv.audio_format = v.into(),
+            ))
+            .child(div().mt(px(9.)).text_size(tx(13.)).text_color(text3()).child(match picked {
+                "m4a" => "AAC. Small, and plays on phones and in browsers",
+                "wav" => "Not compressed. Big, for editing",
+                "flac" => "Compressed without losing anything. For editing and archiving",
+                _ => "Plays everywhere",
+            }))
     }
 
     fn format_section(&self, cx: &mut Context<Self>) -> Div {
@@ -198,7 +221,10 @@ impl Clipdat {
                         v => format!("{}{} dB", if v > 0.0 { "+" } else { "−" }, v.abs()),
                     }).w(px(66.)).flex_none())
             }))
-            .when(picked.len() > 1, |d| {
+            .when(picked.len() > 1 && self.mode == Mode::Audio, |d| {
+                d.child(div().mt(px(8.)).text_size(tx(13.)).text_color(text3()).child("Mixed into one track"))
+            })
+            .when(picked.len() > 1 && self.mode != Mode::Audio, |d| {
                 d.child(div().mt(px(10.)).child(self.seg(
                     "mix",
                     adv.mix,
@@ -324,7 +350,8 @@ impl Clipdat {
                     }),
             );
 
-        if self.mode != Mode::Lossless {
+        let audio_only = self.mode == Mode::Audio;
+        if !matches!(self.mode, Mode::Lossless | Mode::Audio) {
             body = body
                 .child(sub_header("Rate control"))
                 .child(grid(vec![
@@ -387,7 +414,7 @@ impl Clipdat {
         } else {
             body = body
                 .child(grid({
-                    let v = vec![
+                    let mut v = vec![
                         self.dd_field("Codec", "a-ac", vec![
                             ("aac".to_string(), Opt::new("AAC").desc("Plays everywhere")),
                             ("libopus".to_string(), Opt::new("Opus").desc("Better at low bitrates")),
@@ -398,6 +425,13 @@ impl Clipdat {
                         self.dd_field("Channels", "a-ch", s(&[("2", "Stereo", None), ("1", "Mono", None), ("src", "Source", None)]), a.channels.clone(), cx, |t, v| t.settings.adv.channels = v),
                         self.dd_field("Sample rate", "a-sr", u(&[(48000, "48 kHz", None), (44100, "44.1 kHz", None)]), a.sample_rate, cx, |t, v| t.settings.adv.sample_rate = v),
                     ];
+                    // The format picks the codec, and WAV and FLAC have no bitrate to choose.
+                    if audio_only {
+                        v.remove(0);
+                        if matches!(a.audio_format.as_str(), "wav" | "flac") {
+                            v.remove(0);
+                        }
+                    }
                     v
                 }))
                 .child(div().h(px(6.)))
@@ -406,9 +440,9 @@ impl Clipdat {
 
         body = body
             .child(sub_header("Output"))
-            .child(self.toggle_row("a-fast", "Fast start", Some("Starts playing before the file has fully loaded"), a.faststart, cx, |t, v| t.settings.adv.faststart = v))
+            .when(!audio_only, |d| d.child(self.toggle_row("a-fast", "Fast start", Some("Starts playing before the file has fully loaded"), a.faststart, cx, |t, v| t.settings.adv.faststart = v)))
             .child(self.toggle_row("a-meta", "Keep metadata", Some("Title, recording date, encoder tags"), a.keep_meta, cx, |t, v| t.settings.adv.keep_meta = v))
-            .child(self.toggle_row("a-hw", "Hardware decoding", Some("Decodes on NVDEC and keeps frames on the GPU"), a.hwdec, cx, |t, v| t.settings.adv.hwdec = v));
+            .when(!audio_only, |d| d.child(self.toggle_row("a-hw", "Hardware decoding", Some("Decodes on NVDEC and keeps frames on the GPU"), a.hwdec, cx, |t, v| t.settings.adv.hwdec = v)));
 
         if self.settings.show_command {
             let cmd = export::preview(&self.build_request(cx));
@@ -458,19 +492,19 @@ impl Clipdat {
 
 /// Built-in presets are about encoding: they leave the picked tracks and extra arguments alone.
 fn keep_clip_options(preset: Adv, cur: &Adv) -> Adv {
-    Adv { extra: cur.extra.clone(), tracks: cur.tracks.clone(), mix: cur.mix, vols: cur.vols.clone(), ..preset }
+    Adv { extra: cur.extra.clone(), tracks: cur.tracks.clone(), mix: cur.mix, vols: cur.vols.clone(), audio_format: cur.audio_format.clone(), ..preset }
 }
 
 fn adv_eq_ignoring_extra(a: &Adv, b: &Adv) -> bool {
     Adv { extra: String::new(), ..a.clone() } == Adv { extra: String::new(), ..b.clone() }
 }
 
-/// Number of options in the Advanced section that differ from the defaults (the audio tracks have
-/// their own section).
+/// Number of options in the Advanced section that differ from the defaults (the audio tracks and
+/// the audio-only format have their own sections).
 fn adv_diff(a: &Adv, d: &Adv) -> usize {
     let (va, vd) = (serde_json::to_value(a).unwrap_or_default(), serde_json::to_value(d).unwrap_or_default());
     match (va.as_object(), vd.as_object()) {
-        (Some(x), Some(y)) => x.iter().filter(|(k, v)| !matches!(k.as_str(), "tracks" | "mix" | "vols") && y.get(*k) != Some(*v)).count(),
+        (Some(x), Some(y)) => x.iter().filter(|(k, v)| !matches!(k.as_str(), "tracks" | "mix" | "vols" | "audioFormat") && y.get(*k) != Some(*v)).count(),
         _ => 0,
     }
 }
@@ -518,13 +552,19 @@ fn command_block(cmd: &str) -> AnyElement {
         .line_height(tx(18.))
         .flex()
         .flex_col()
+        .min_w(px(0.))
+        // Never wider than the panel, whatever wrapping can't fix.
+        .overflow_hidden()
         .children(lines.into_iter().enumerate().map(|(li, words)| {
             div()
                 .flex()
                 .flex_wrap()
+                .min_w(px(0.))
                 .gap_x(px(6.))
                 .when(li > 0, |d| d.pl(px(12.)))
-                .children(words.into_iter().map(|(w, c)| div().text_color(c).child(SharedString::from(w))))
+                // A path has no spaces to wrap at: let a long word shrink to the line, so it breaks
+                // inside itself instead of running out of the panel.
+                .children(words.into_iter().map(|(w, c)| div().min_w(px(0.)).max_w_full().text_color(c).child(SharedString::from(w))))
         }))
         .into_any_element()
 }

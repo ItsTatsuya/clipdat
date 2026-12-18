@@ -56,6 +56,8 @@ pub struct Adv {
     pub abitrate: u32,
     pub channels: String,
     pub sample_rate: u32,
+    /// The file an audio-only export makes: "mp3" | "m4a" | "wav" | "flac".
+    pub audio_format: String,
     /// Volume change in dB, by track.
     pub vols: Vec<f64>,
     pub loudnorm: bool,
@@ -97,6 +99,7 @@ impl Default for Adv {
             abitrate: 128,
             channels: "2".into(),
             sample_rate: 48000,
+            audio_format: "mp3".into(),
             vols: Vec::new(),
             loudnorm: false,
             faststart: true,
@@ -245,7 +248,7 @@ pub fn listen(adv: &Adv, audio: &[AudioTrack]) -> Listen {
 pub struct ExportReq {
     pub input: String,
     pub segments: Vec<[f64; 2]>,
-    /// "size" | "quality" | "lossless"
+    /// "size" | "quality" | "lossless" | "audio"
     pub mode: String,
     pub limit_mb: f64,
     /// "h264" | "hevc" | "av1"
@@ -403,6 +406,83 @@ fn audio_args(req: &ExportReq) -> Vec<String> {
     out
 }
 
+/// The audio formats an audio-only export can make: (id, extension, encoder).
+pub const AUDIO_FORMATS: [(&str, &str, &str); 4] =
+    [("mp3", "mp3", "libmp3lame"), ("m4a", "m4a", "aac"), ("wav", "wav", "pcm_s16le"), ("flac", "flac", "flac")];
+
+fn audio_format(req: &ExportReq) -> (&'static str, &'static str, &'static str) {
+    AUDIO_FORMATS.iter().copied().find(|f| f.0 == req.adv.audio_format).unwrap_or(AUDIO_FORMATS[0])
+}
+
+/// The extension of the files `req` makes.
+pub fn extension(req: &ExportReq) -> &'static str {
+    if req.mode == "audio" { audio_format(req).1 } else { "mp4" }
+}
+
+/// The tracks an audio-only export takes. "No audio" makes no sense there, so it falls back to
+/// the first track like a choice this video doesn't have.
+fn audio_only_tracks(req: &ExportReq) -> Vec<usize> {
+    let a = Adv { acodec: if req.adv.acodec == "none" { "aac".into() } else { req.adv.acodec.clone() }, ..req.adv.clone() };
+    let t = a.picked_tracks(req.audio_tracks);
+    if t.is_empty() && req.audio_tracks > 0 { vec![0] } else { t }
+}
+
+/// One segment's audio, without the picture. Picked tracks are always mixed into one: an audio
+/// file has room for a single stream.
+fn audio_only_args(req: &ExportReq, seg: [f64; 2], out: &str) -> Vec<String> {
+    let a = &req.adv;
+    let tracks = audio_only_tracks(req);
+    let mut args = global_args();
+    args.extend(input_args(seg, &req.input));
+    const LOUDNORM: &str = "loudnorm=I=-14:TP=-1.5:LRA=11";
+    if tracks.len() > 1 {
+        let extra = if a.loudnorm { format!(",{LOUDNORM}") } else { String::new() };
+        let fc = mix_graph(a, &tracks, |t| format!("[0:a:{t}]"), &extra, "[aout]");
+        args.extend([s("-filter_complex"), fc, s("-map"), s("[aout]")]);
+    } else if let Some(t) = tracks.first() {
+        args.extend([s("-map"), format!("0:a:{t}")]);
+        let mut f = Vec::new();
+        if a.volume(*t) != 0.0 {
+            f.push(format!("volume={}dB", a.volume(*t)));
+        }
+        if a.loudnorm {
+            f.push(s(LOUDNORM));
+        }
+        if !f.is_empty() {
+            args.extend([s("-filter:a"), f.join(",")]);
+        }
+    }
+    args.extend([s("-vn"), s("-sn"), s("-dn")]);
+    args.extend(audio_encode_args(req));
+    args.push(s(out));
+    args
+}
+
+/// The codec and container options of an audio-only export, after its streams are picked.
+fn audio_encode_args(req: &ExportReq) -> Vec<String> {
+    let a = &req.adv;
+    let (id, _, encoder) = audio_format(req);
+    let mut args = vec![s("-c:a"), s(encoder)];
+    if matches!(id, "mp3" | "m4a") {
+        args.extend([s("-b:a"), format!("{}k", a.abitrate)]);
+    }
+    if a.channels != "src" {
+        args.extend([s("-ac"), a.channels.clone()]);
+    } else if id == "mp3" {
+        // MP3 holds one or two channels: "Source" 5.1 would fail. Two keep a mono source mono-ish.
+        args.extend([s("-ac"), s("2")]);
+    }
+    args.extend([s("-ar"), s(a.sample_rate)]);
+    if id == "m4a" && a.faststart {
+        args.extend([s("-movflags"), s("+faststart")]);
+    }
+    if !a.keep_meta {
+        args.extend([s("-map_metadata"), s("-1"), s("-map_chapters"), s("-1")]);
+    }
+    args.extend(a.extra.split_whitespace().map(String::from));
+    args
+}
+
 fn tail_args(req: &ExportReq) -> Vec<String> {
     let mut out = Vec::new();
     if req.adv.faststart {
@@ -421,6 +501,9 @@ fn input_args(seg: [f64; 2], input: &str) -> Vec<String> {
 
 /// Full argument list for one segment.
 pub fn segment_args(req: &ExportReq, seg: [f64; 2], out: &str, video_kbps: u32) -> Vec<String> {
+    if req.mode == "audio" {
+        return audio_only_args(req, seg, out);
+    }
     if req.mode == "lossless" {
         let mut args = global_args();
         args.extend(input_args(seg, &req.input));
@@ -623,7 +706,7 @@ pub fn profile_for(codec: &str, picked: &str) -> &'static str {
 /// The command shown in the Advanced panel (first segment).
 pub fn preview(req: &ExportReq) -> String {
     let seg = req.segments.first().copied().unwrap_or([0.0, 0.0]);
-    let out = Path::new(&req.out_dir).join(format!("{}.mp4", req.name));
+    let out = Path::new(&req.out_dir).join(format!("{}.{}", req.name, extension(req)));
     let args = segment_args(req, seg, &out.to_string_lossy(), req.video_kbps);
     let q = |a: &String| {
         if a.contains(' ') || a.contains(';') || a.contains('[') || a.contains('\'') {
@@ -665,11 +748,11 @@ fn clean_name(name: &str) -> String {
 
 /// Picks a free file name and claims it with an empty file, so two exports running at the same
 /// time never write to the same one.
-fn claim_path(dir: &Path, name: &str) -> Result<PathBuf> {
+fn claim_path(dir: &Path, name: &str, ext: &str) -> Result<PathBuf> {
     let clean = clean_name(name);
     let mut n = 1;
     loop {
-        let p = dir.join(if n == 1 { format!("{clean}.mp4") } else { format!("{clean} ({n}).mp4") });
+        let p = dir.join(if n == 1 { format!("{clean}.{ext}") } else { format!("{clean} ({n}).{ext}") });
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
             Ok(_) => return Ok(p),
             Err(_) if p.exists() => n += 1,
@@ -741,6 +824,9 @@ async fn run_ffmpeg(
 pub fn start(ui: smol::channel::Sender<Event>, jobs: &'static Jobs, req: ExportReq) -> Result<u64> {
     if req.segments.is_empty() {
         bail!("nothing to export");
+    }
+    if req.mode == "audio" && req.audio_tracks == 0 {
+        bail!("this video has no sound");
     }
     let id = jobs.next.fetch_add(1, Ordering::Relaxed) + 1;
     let (tx, rx) = watch::channel(false);
@@ -821,7 +907,7 @@ async fn export_files(
     let files: Vec<Vec<[f64; 2]>> = if merge { vec![req.segments.clone()] } else { req.segments.iter().map(|s| vec![*s]).collect() };
     for i in 0..files.len() {
         let name = if files.len() == 1 { req.name.clone() } else { format!("{}_{}", req.name, i + 1) };
-        finals.push(claim_path(out_dir, &name)?);
+        finals.push(claim_path(out_dir, &name, extension(req))?);
     }
 
     let mut req = req.clone();
@@ -865,7 +951,11 @@ async fn export_file(
 ) -> Result<u64> {
     let size_of = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     if req.mode != "size" {
-        let phase = if req.mode == "lossless" { "copying" } else { "encoding" };
+        let phase = match req.mode.as_str() {
+            "lossless" => "copying",
+            "audio" => "extracting",
+            _ => "encoding",
+        };
         let rates = vec![Rate { kbps: req.video_kbps.max(100), then: None }; segs.len()];
         encode(req, segs, file, tmp, &rates, phase, cancel, report).await?;
         return Ok(size_of(file));
@@ -1111,8 +1201,16 @@ async fn encode(
     let join = segs.len() > 1;
     let mut done = 0.0;
     let mut parts = Vec::new();
+    // Joined audio is cut to WAV and encoded once at the end: compressed parts stream-copied
+    // together leave gaps and broken timestamps where they meet.
+    let audio_parts = join && req.mode == "audio";
+    let final_req = req.clone();
+    if audio_parts {
+        req.adv.audio_format = "wav".into();
+        req.adv.extra.clear();
+    }
     for (i, seg) in segs.iter().enumerate() {
-        let target = if join { tmp.join(format!("seg{i}.mp4")) } else { out.to_path_buf() };
+        let target = if join { tmp.join(format!("seg{i}.{}", extension(req))) } else { out.to_path_buf() };
         let overall = |part: f64| (done + part * len(seg)) / total * if join { 0.97 } else { 1.0 };
         if let Some((cut, high)) = rates[i].then {
             let part = |s: Step| report(Step { progress: overall(s.progress), ..s });
@@ -1123,13 +1221,14 @@ async fn encode(
         }
         loop {
             let args = segment_args(req, *seg, &target.to_string_lossy(), rates[i].kbps);
-            let height = out_height(req);
+            let height = if req.mode == "audio" { 0 } else { out_height(req) };
             let on_progress = |t: f64, fps, speed| {
                 let progress = overall((t / len(seg)).min(1.0));
                 report(Step { phase, progress, fps, speed, height, out_fps: out_fps(req).round() as u32 });
             };
             let Err(e) = run_ffmpeg(&args, cancel, on_progress).await else { break };
-            if req.mode == "lossless" || e.to_string() == "cancelled" {
+            // Only the video encoder has settings to give up.
+            if req.mode == "lossless" || req.mode == "audio" || e.to_string() == "cancelled" {
                 return Err(e);
             }
             if !relax(req) {
@@ -1146,6 +1245,13 @@ async fn encode(
     let list = tmp.join("list.txt");
     let body: String = parts.iter().map(|p| format!("file '{}'\n", p.to_string_lossy().replace('\'', "'\\''"))).collect();
     tokio::fs::write(&list, body).await?;
+    if audio_parts {
+        *req = final_req;
+        let mut args = vec![s("-hide_banner"), s("-y"), s("-nostats"), s("-f"), s("concat"), s("-safe"), s("0"), s("-i"), list.to_string_lossy().into_owned()];
+        args.extend(audio_encode_args(req));
+        args.push(out.to_string_lossy().into_owned());
+        return run_ffmpeg(&args, cancel, |_, _, _| {}).await;
+    }
     let mut args = vec![
         s("-hide_banner"), s("-y"), s("-nostats"), s("-f"), s("concat"), s("-safe"), s("0"),
         s("-i"), list.to_string_lossy().into_owned(), s("-map"), s("0"), s("-c"), s("copy"),
@@ -1156,10 +1262,10 @@ async fn encode(
         // makes ffmpeg shift everything to zero and the lead-in plays.
         args.push(s("-copyts"));
     }
-    if req.codec == "hevc" && req.mode != "lossless" {
+    if req.codec == "hevc" && !matches!(req.mode.as_str(), "lossless" | "audio") {
         args.extend([s("-tag:v"), s("hvc1")]);
     }
-    if req.adv.faststart {
+    if req.adv.faststart && matches!(extension(req), "mp4" | "m4a") {
         args.extend([s("-movflags"), s("+faststart")]);
     }
     args.push(out.to_string_lossy().into_owned());
@@ -1380,10 +1486,10 @@ mod tests {
     fn claimed_names_are_unique() {
         let dir = std::env::temp_dir().join(format!("clipdat-claim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (a, b) = (claim_path(&dir, "x").unwrap(), claim_path(&dir, "x").unwrap());
+        let (a, b) = (claim_path(&dir, "x", "mp4").unwrap(), claim_path(&dir, "x", "mp4").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
         assert_ne!(a, b);
-        assert!(claim_path(&dir, "x").is_err(), "a missing folder is an error, not a hang");
+        assert!(claim_path(&dir, "x", "mp4").is_err(), "a missing folder is an error, not a hang");
     }
 
     /// Generates a small source with the bundled ffmpeg.
@@ -1788,5 +1894,127 @@ mod tests {
             assert!(std::fs::metadata(f).unwrap().len() <= 10_000_000);
             assert_eq!(crate::backend::media::probe(f).await.unwrap().vcodec, "av1");
         }
+    }
+
+    // ---- audio-only exports, against a sample made here (needs only the bundled ffmpeg)
+
+    /// 8 s: a picture, a stereo 440 Hz track and a 5.1 880 Hz one.
+    async fn audio_sample(dir: &Path) -> (String, crate::backend::media::MediaInfo) {
+        tokio::fs::create_dir_all(dir).await.unwrap();
+        let out = dir.join("src.mkv").to_string_lossy().into_owned();
+        let ok = sidecar_cmd("ffmpeg").unwrap()
+            .args(["-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=8",
+                "-f", "lavfi", "-i", "sine=f=440:d=8",
+                "-f", "lavfi", "-i", "sine=f=880:d=8",
+                "-filter_complex", "[2:a]pan=5.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0[six]",
+                "-map", "0:v", "-map", "1:a", "-map", "[six]", "-c:v", "mpeg4", "-c:a", "aac", "-ac:a:0", "2", &out])
+            .status().await.unwrap().success();
+        assert!(ok, "making the sample");
+        let info = crate::backend::media::probe(&out).await.unwrap();
+        (out, info)
+    }
+
+    fn audio_req(input: &str, info: &crate::backend::media::MediaInfo, out_dir: &Path, format: &str, segs: Vec<[f64; 2]>) -> ExportReq {
+        ExportReq {
+            input: input.into(), segments: segs, mode: "audio".into(), limit_mb: 10.0, codec: "h264".into(), quality: 68.0,
+            height: 0, fps: 0.0, video_kbps: 0, auto_fit: None, need: None, merge: true,
+            out_dir: out_dir.to_string_lossy().into_owned(), name: format!("a-{format}"), copy_clipboard: false, reveal: false,
+            src_width: info.width, src_height: info.height, src_fps: info.fps, audio_tracks: info.audio.len(),
+            src_hdr: false, src_pix_fmt: info.pix_fmt.clone(), src_rotated: false,
+            adv: Adv { audio_format: format.into(), tracks: vec![0], ..Adv::default() },
+        }
+    }
+
+    /// (duration, codec, channels, video streams, audio streams) as ffprobe sees them.
+    async fn audio_of(f: &str) -> (f64, String, u64, usize, usize) {
+        let out = sidecar_cmd("ffprobe").unwrap()
+            .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", f]).output().await.unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let streams = j["streams"].as_array().cloned().unwrap_or_default();
+        let a: Vec<&serde_json::Value> = streams.iter().filter(|s| s["codec_type"] == "audio").collect();
+        let v = streams.iter().filter(|s| s["codec_type"] == "video").count();
+        let dur = j["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0);
+        (dur, a[0]["codec_name"].as_str().unwrap_or_default().into(), a[0]["channels"].as_u64().unwrap_or(0), v, a.len())
+    }
+
+    async fn run_audio(req: &ExportReq) -> Result<Vec<String>> {
+        let (_tx, rx) = watch::channel(false);
+        run_job(1, req, rx, &|_| {}).await.map(|(files, _)| files)
+    }
+
+    #[tokio::test]
+    async fn audio_only_every_format_joined_and_separate() {
+        let dir = std::env::temp_dir().join(format!("clipdat-audio-{}", std::process::id()));
+        let (src, info) = audio_sample(&dir).await;
+        assert_eq!(info.audio.len(), 2);
+        for (format, codec) in [("mp3", "mp3"), ("m4a", "aac"), ("wav", "pcm_s16le"), ("flac", "flac")] {
+            // Two parts joined: 2 s + 2.5 s.
+            let req = audio_req(&src, &info, &dir, format, vec![[1.0, 3.0], [4.0, 6.5]]);
+            let files = run_audio(&req).await.unwrap_or_else(|e| panic!("{format} joined: {e}"));
+            assert_eq!(files.len(), 1);
+            assert!(files[0].ends_with(&format!("a-{format}.{format}")), "{}", files[0]);
+            let (dur, c, ch, v, a) = audio_of(&files[0]).await;
+            assert_eq!((c.as_str(), ch, v, a), (codec, 2, 0, 1), "{format}");
+            assert!((dur - 4.5).abs() < 0.08, "{format} joined is {dur} s");
+
+            // The same as separate files.
+            let req = ExportReq { merge: false, name: format!("s-{format}"), ..req };
+            let files = run_audio(&req).await.unwrap_or_else(|e| panic!("{format} separate: {e}"));
+            assert_eq!(files.len(), 2);
+            for (f, want) in files.iter().zip([2.0, 2.5]) {
+                let (dur, ..) = audio_of(f).await;
+                assert!((dur - want).abs() < 0.08, "{f} is {dur} s");
+            }
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn audio_only_tracks_channels_and_names() {
+        let dir = std::env::temp_dir().join(format!("clipdat-audio2-{}", std::process::id()));
+        let (src, info) = audio_sample(&dir).await;
+        let base = audio_req(&src, &info, &dir, "mp3", vec![[0.5, 2.5]]);
+
+        // A 5.1 track kept as it is: MP3 can't hold that, M4A and FLAC can.
+        for (format, want) in [("mp3", 2), ("m4a", 6), ("flac", 6)] {
+            let mut r = audio_req(&src, &info, &dir, format, vec![[0.5, 2.5]]);
+            r.adv.tracks = vec![1];
+            r.adv.channels = "src".into();
+            r.name = format!("six-{format}");
+            let f = run_audio(&r).await.unwrap_or_else(|e| panic!("5.1 to {format}: {e}"));
+            assert_eq!(audio_of(&f[0]).await.2, want, "{format}");
+        }
+
+        // Stereo and 5.1 mixed, with a volume change and loudness normalizing.
+        let mut r = ExportReq { name: "mixed".into(), ..base.clone() };
+        r.adv.tracks = vec![0, 1];
+        r.adv.mix = false; // an audio file always mixes
+        r.adv.set_volume(1, -6.0);
+        r.adv.loudnorm = true;
+        let f = run_audio(&r).await.unwrap();
+        let (dur, _, ch, _, a) = audio_of(&f[0]).await;
+        assert_eq!((ch, a), (2, 1));
+        assert!((dur - 2.0).abs() < 0.08, "{dur}");
+
+        // "No audio" picked for clips: an audio export still takes the first track.
+        let mut r = ExportReq { name: "none".into(), ..base.clone() };
+        r.adv.acodec = "none".into();
+        assert!(run_audio(&r).await.is_ok());
+
+        // Names are never overwritten.
+        let r = ExportReq { name: "same".into(), ..base.clone() };
+        let (a, b) = (run_audio(&r).await.unwrap(), run_audio(&r).await.unwrap());
+        assert!(a[0].ends_with("same.mp3") && b[0].ends_with("same (2).mp3"), "{a:?} {b:?}");
+
+        // The command shown in Options names the right file.
+        assert!(preview(&base).contains("a-mp3.mp3"));
+        assert!(!preview(&base).contains("-c:v"));
+
+        // A silent video can't be exported as audio.
+        let (ui, _rx) = smol::channel::unbounded();
+        let jobs: &'static Jobs = Box::leak(Box::new(Jobs::default()));
+        assert!(start(ui, jobs, ExportReq { audio_tracks: 0, ..base }).is_err());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

@@ -13,7 +13,7 @@ use gpui::{
 
 use super::{
     anim::{ease_out_cubic, lerp, share},
-    app::{Clipdat, Drag, OpenMenu, FADE, FLASH, GAP, OSD, TITLEBAR_H},
+    app::{Clipdat, Drag, OpenMenu, Opt, FADE, FLASH, GAP, OSD, TITLEBAR_H},
     theme::*,
     widgets::*,
 };
@@ -21,6 +21,7 @@ use crate::fmt;
 
 /// Id of the audio track menu (see `Clipdat::audio_button`).
 pub const AUDIO_MENU: &str = "audio";
+pub const QUEUE_MENU: &str = "queue";
 
 /// Dev builds count redraws into the file named by `CLIPDAT_PROF`: how many, and microseconds
 /// spent building each.
@@ -109,10 +110,9 @@ impl Render for Clipdat {
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.dropping = false;
-                let list = paths.paths();
-                if let Some(p) = list.iter().find(|p| Clipdat::video_ext_ok(p)).or(list.first()) {
-                    this.open_file(p.to_string_lossy().into_owned(), window, cx);
-                }
+                // Several videos at once make a queue.
+                let list = paths.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                this.open_queue(list, window, cx);
             }))
             .when(self.drag.is_some(), |d| d.child(self.drag_tracker()))
             .child(self.video_surface(cx))
@@ -142,6 +142,7 @@ impl Render for Clipdat {
             .when_some(self.osd.clone(), |d, (t, at)| d.child(self.osd_label(t, at)))
             .child(self.toast_list())
             .when(self.settings_e > 0.001, |d| d.child(self.settings_modal(cx)))
+            .when(!window.is_fullscreen(), |d| d.child(self.captions(window)))
             .children(menus);
         if self.glides.borrow_mut().end_frame() {
             window.request_animation_frame();
@@ -280,17 +281,17 @@ impl Clipdat {
             .child(t)
     }
 
-    fn titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let fs = window.is_fullscreen();
-        // How much of this belongs to the player, next to the start screen.
-        let player = 1. - self.home_e;
-        let choose = self.home_e.max(self.clip_e);
-        let wide = un(window.viewport_size().width) >= 860.;
+    /// Minimize, maximize and close. Like the system's own: flush with the window's top and right
+    /// edges and the full height of the bar, so the corner of a maximized window is Close.
+    ///
+    /// They're drawn last, above the settings and the clip options: GPUI hit-tests them like any
+    /// other element, so whatever covered them (the settings' scrim did) took their clicks.
+    fn captions(&self, window: &Window) -> impl IntoElement {
         let caption = |id: &'static str, name: &'static str, area: WindowControlArea, close: bool| {
             div()
                 .id(id)
                 .w(px(CAPTION_W))
-                .h(px(40.))
+                .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -300,6 +301,25 @@ impl Clipdat {
                 .hover(move |s| s.bg(if close { red().opacity(0.85) } else { rgba_white(0x18) }))
                 .child(icon(name, 17., text()))
         };
+        let max = if window.is_maximized() { "restore" } else { "max" };
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .h(px(TITLEBAR_H))
+            .flex()
+            .opacity(1. - self.idle_e)
+            .child(caption("min", "min", WindowControlArea::Min, false))
+            .child(caption("max", max, WindowControlArea::Max, false))
+            .child(caption("close", "close", WindowControlArea::Close, true))
+    }
+
+    fn titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fs = window.is_fullscreen();
+        // How much of this belongs to the player, next to the start screen.
+        let player = 1. - self.home_e;
+        let choose = self.home_e.max(self.clip_e);
+        let wide = un(window.viewport_size().width) >= 860.;
         div()
             .absolute()
             .top_0()
@@ -360,15 +380,8 @@ impl Clipdat {
                 )
             })
             .child(self.button("gear", Some("gear"), "", false, cx, |this, _, cx| this.open_settings(this.settings_tab, cx)).occlude().map(tip("Settings", &["Ctrl", ","])))
-            .when(!fs, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .child(caption("min", "min", WindowControlArea::Min, false))
-                        .child(caption("max", "max", WindowControlArea::Max, false))
-                        .child(caption("close", "close", WindowControlArea::Close, true)),
-                )
-            })
+            // Room for the window's own buttons (`captions`), drawn on top of everything.
+            .when(!fs, |d| d.child(div().w(px(CAPTION_W * 3.)).flex_none()))
             .when(fs, |d| d.child(div().w(px(8.))))
     }
 
@@ -376,6 +389,8 @@ impl Clipdat {
     fn osc(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fs = window.is_fullscreen();
         let small = un(window.viewport_size().width) < 800.;
+        // Previous / Next and the list, once there's more than one video to go through.
+        let listed = self.queue.len() > 1;
         // Whatever isn't being dragged steps back.
         let dim = |other: bool| if other { lerp(1., 0.22, self.drag_e) } else { 1. };
         let (seeking, volume) = (!self.drag_volume, self.drag_volume);
@@ -452,9 +467,24 @@ impl Clipdat {
                                     .items_center()
                                     .gap(px(8.))
                                     .opacity(dim(volume))
+                                    .when(listed, |d| {
+                                        d.child(
+                                            self.ib("prev", "prev", 19., 38., cx, |this, w, cx| this.play_queued(-1, w, cx))
+                                                .when(self.queued(-1).is_none() && self.time <= 3.0, |d| d.opacity(0.4))
+                                                .map(tip("Previous video", &["Shift", "P"])),
+                                        )
+                                    })
                                     .child(self.ib("rew", "rew", 19., 38., cx, |this, _, _| this.seek(this.time - this.settings.skip, true)).map(tip(format!("Back {} seconds", self.settings.skip), &["←"])))
                                     .child(self.play_button("pp", cx))
-                                    .child(self.ib("ff", "ff", 19., 38., cx, |this, _, _| this.seek(this.time + this.settings.skip, true)).map(tip(format!("Forward {} seconds", self.settings.skip), &["→"]))),
+                                    .child(self.ib("ff", "ff", 19., 38., cx, |this, _, _| this.seek(this.time + this.settings.skip, true)).map(tip(format!("Forward {} seconds", self.settings.skip), &["→"])))
+                                    .when(listed, |d| {
+                                        let next = self.queued(1).map(|p| format!("Next: {}", fmt::stem(p)));
+                                        d.child(
+                                            self.ib("next", "next", 19., 38., cx, |this, w, cx| this.play_queued(1, w, cx))
+                                                .when(next.is_none(), |d| d.opacity(0.4))
+                                                .map(tip(next.unwrap_or_else(|| "This is the last video".into()), &["Shift", "N"])),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -465,6 +495,7 @@ impl Clipdat {
                                     .items_center()
                                     .gap(px(8.))
                                     .opacity(dim(volume))
+                                    .when(listed, |d| d.child(self.queue_button(small, cx)))
                                     .child(
                                         self.button("clip", Some("scissors"), "Clip", true, cx, |this, _, _| this.set_clip_mode(true))
                                             .child(key_cap("C").bg(rgb(0xcfced6)).text_color(rgb(0x4a4950)).mr(px(-5.)))
@@ -616,14 +647,21 @@ impl Clipdat {
 
     /// Thumbnail + time above a seek surface. `x` is relative to the surface.
     pub fn preview(&self, x: f32, width: f32, t: f64, bottom: f32) -> Div {
-        const W: f32 = 208.;
+        // Shaped like the video: 208 wide for a landscape one, up to 168 tall for a portrait one.
+        // A fixed 16:9 box let a tall picture spill out above and below it.
+        const MAX_W: f32 = 208.;
+        const MAX_H: f32 = 168.;
+        let aspect = self.info.as_ref().map(|i| i.aspect as f32).filter(|a| a.is_finite() && *a > 0.05).unwrap_or(16. / 9.);
+        let h = (MAX_W / aspect).min(MAX_H);
+        // Room for the time under it, even for a sliver of a video.
+        let w = (h * aspect).clamp(72., MAX_W);
         let th = fmt::nearest(&self.thumbs, t).map(|t| PathBuf::from(&t.path));
-        let left = (x - W / 2.).clamp(-8., (width - W + 8.).max(-8.));
+        let left = (x - w / 2.).clamp(-8., (width - w + 8.).max(-8.));
         div()
             .absolute()
             .bottom(px(bottom))
             .left(px(left))
-            .w(px(W))
+            .w(px(w))
             .flex()
             .flex_col()
             .items_center()
@@ -632,16 +670,49 @@ impl Clipdat {
                 d.child(
                     div()
                         .relative()
-                        .w(px(W))
-                        .h(px(W * 9. / 16.))
+                        .w(px(w))
+                        .h(px(h))
                         .rounded(px(14.))
                         .bg(black())
                         .shadow_lg()
-                        .child(img(p).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover))
+                        // The box has the video's shape, so the still fills it exactly. Thumbnails keep
+                        // the stored pixel shape, which Fill turns into the shown one.
+                        .child(div().size_full().rounded(px(14.)).overflow_hidden().child(img(p).size_full().rounded(px(14.)).object_fit(ObjectFit::Fill)))
                         .child(div().absolute().inset_0().rounded(px(14.)).border_1().border_color(rail())),
                 )
             })
             .child(div().px(px(9.)).py(px(2.)).rounded(px(8.)).bg(tag_bg()).text_size(tx(13.5)).font_features(tnum()).child(fmt::short(t)))
+    }
+
+    /// Where this video is in the queue; opens the list of them.
+    fn queue_button(&self, small: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let label = if small { String::new() } else { format!("{} / {}", self.queue_at + 1, self.queue.len()) };
+        self.button(QUEUE_MENU, Some("list"), label, false, cx, |this, _, cx| {
+            if this.menu.as_ref().is_some_and(|m| m.id == QUEUE_MENU) {
+                this.close_menu();
+                return;
+            }
+            // A folder can hold thousands: list the ones around this video.
+            const SHOWN: usize = 60;
+            let at = this.queue_at;
+            let first = at.saturating_sub(10).min(this.queue.len().saturating_sub(SHOWN));
+            let opts = this
+                .queue
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(SHOWN)
+                .map(|(i, p)| {
+                    let o = Opt::new(fmt::stem(p));
+                    if i == at { o.desc("Playing") } else if i == at + 1 { o.desc("Up next") } else { o }
+                })
+                .collect();
+            this.open_menu(QUEUE_MENU, opts, at - first, std::rc::Rc::new(move |this, i, w, cx| this.play_queue_entry(first + i, w, cx)));
+            cx.notify();
+        })
+        .font_features(tnum())
+        .child(self.probe_el(QUEUE_MENU))
+        .map(tip("Up next", &[]))
     }
 
     /// Shows which audio tracks are playing (and go into the clip); opens the track picker.
@@ -731,6 +802,7 @@ impl Clipdat {
                             "refining" => "Room to spare, improving quality".to_string(),
                             "merging" => "Joining the parts".to_string(),
                             _ if j.label == "lossless" => "Copying".to_string(),
+                            _ if j.label == "audio" => "Extracting audio".to_string(),
                             _ if e.height > 0 => format!("Exporting {}p{}", e.height, e.out_fps),
                             _ => "Exporting".to_string(),
                         };
@@ -794,7 +866,10 @@ impl Clipdat {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("{}.mp4", j.name)))
+                                    .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(
+                                        // The file it really became (a taken name gets " (2)"), once there is one.
+                                        j.ev.outputs.first().map(|o| fmt::basename(o)).unwrap_or_else(|| j.name.clone()),
+                                    ))
                                     .child(div().mt(px(1.)).text_size(tx(13.)).text_color(color).font_features(tnum()).child(line))
                                     .child(div().mt(px(8.)).child(bar(4., prog, bar_color))),
                             )
@@ -866,6 +941,8 @@ impl Clipdat {
         // Comes out of its button.
         let slide = px(7. * (1. - e));
         let audio = m.id == AUDIO_MENU;
+        // Both buttons sit near the bottom of the window, so their menus open upwards.
+        let up = audio || m.id == QUEUE_MENU;
         let mut rows: Vec<AnyElement> = Vec::new();
         if audio {
             let n = self.audio_track_count();
@@ -933,15 +1010,15 @@ impl Clipdat {
         }
         deferred(
             anchored()
-                // The audio button sits near the bottom of the window, so its menu opens upwards.
-                .when(audio, |m| m.anchor(gpui::Anchor::BottomLeft).position(point(a.origin.x, a.origin.y - px(6.) + slide)))
-                .when(!audio, |m| m.position(point(a.origin.x, a.origin.y + a.size.height + px(6.) - slide)))
+                .when(up, |m| m.anchor(gpui::Anchor::BottomLeft).position(point(a.origin.x, a.origin.y - px(6.) + slide)))
+                .when(!up, |m| m.position(point(a.origin.x, a.origin.y + a.size.height + px(6.) - slide)))
                 .snap_to_window_with_margin(px(8.)).child(
                 div()
                     .id(("menu", live as usize))
                     .opacity(e)
                     .when(live, |d| d.occlude())
                     .min_w(a.size.width)
+                    .when(m.id == QUEUE_MENU, |d| d.max_w(px(460.)))
                     .max_h(px(380.))
                     .overflow_y_scroll()
                     .p(px(7.))

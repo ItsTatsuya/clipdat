@@ -32,6 +32,8 @@ const OBSERVED: &[&str] = &[
     "volume",
     "mute",
     "video-out-params",
+    // With keep-open, mpv pauses on the last frame and says so here: time for the next video.
+    "eof-reached",
 ];
 
 /// time-pos changes with every frame of the video, up to 144 times a second and more.

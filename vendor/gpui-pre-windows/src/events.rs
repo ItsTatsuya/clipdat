@@ -986,6 +986,12 @@ impl WindowsWindowInner {
             return None;
         }
 
+        // Clipdat: the window-control hit test below answers from GPUI's last mouse position, and
+        // `WM_NCHITTEST` comes *before* the move that would update it. Entering min/max/close from
+        // outside the window, or a quick flick onto them, was answered for wherever the mouse was
+        // before, so a click there could land on the client area and do nothing. Move it first.
+        self.sync_mouse_for_hit_test(handle, lparam);
+
         let callback = self.state.callbacks.hit_test_window_control.take();
         let drag_area = if let Some(mut callback) = callback {
             let area = callback();
@@ -1047,6 +1053,43 @@ impl WindowsWindowInner {
         }
 
         drag_area
+    }
+
+    /// Tells GPUI where the mouse is before a hit test, if it moved and no button is held.
+    fn sync_mouse_for_hit_test(&self, handle: HWND, lparam: LPARAM) {
+        unsafe {
+            if !GetCapture().is_invalid() {
+                return;
+            }
+            let held = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+                .iter()
+                .any(|k| GetKeyState(k.0 as i32) < 0);
+            if held {
+                return;
+            }
+        }
+        let mut cursor_point = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        if unsafe { ScreenToClient(handle, &mut cursor_point) }.ok().is_err() {
+            return;
+        }
+        let scale_factor = self.state.scale_factor.get();
+        let position = logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor);
+        if position == self.state.mouse_position.get() {
+            return;
+        }
+        self.state.mouse_position.set(position);
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return;
+        };
+        func(PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: current_modifiers(),
+        }));
+        self.state.callbacks.input.set(Some(func));
     }
 
     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {

@@ -10,6 +10,8 @@ pub enum Mode {
     Size,
     Quality,
     Lossless,
+    /// Only the sound, as an audio file.
+    Audio,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +86,8 @@ pub struct Settings {
     /// Start playing when a video opens, and again from the start when it ends.
     pub autoplay: bool,
     pub repeat: bool,
+    /// When a video ends, open the next one in its folder (or in the files opened together).
+    pub play_next: bool,
     /// Seconds the arrow keys and the buttons next to play jump.
     pub skip: f64,
     /// Length of a new clip, in seconds.
@@ -128,6 +132,7 @@ impl Default for Settings {
             update_found: String::new(),
             autoplay: true,
             repeat: false,
+            play_next: true,
             skip: 5.0,
             clip_secs: 30.0,
             shape: "src".into(),

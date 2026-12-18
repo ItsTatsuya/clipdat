@@ -328,6 +328,12 @@ pub struct Clipdat {
     /// The crop mpv is showing.
     cropped: String,
 
+    // playlist
+    /// What Previous and Next go through: the files opened together, or else the videos in the
+    /// folder of the one playing, in name order.
+    pub queue: Vec<String>,
+    pub queue_at: usize,
+
     // start screen
     pub recents: Vec<Recording>,
     pub recents_loading: bool,
@@ -600,6 +606,8 @@ impl Clipdat {
             swapping: false,
             primed: None,
             prime_task: None,
+            queue: Vec::new(),
+            queue_at: 0,
             stopping: false,
             glides: RefCell::default(),
             scrolls: RefCell::default(),
@@ -1035,6 +1043,20 @@ impl Clipdat {
                         }
                     }
                     "mute" => self.muted = data.as_bool().unwrap_or(false),
+                    "eof-reached" => {
+                        let ended = data.as_bool().unwrap_or(false) && self.path.is_some() && self.file_loaded && self.primed.is_none();
+                        let next = self.queued(1).is_some();
+                        if ended && next && self.settings.play_next && !self.settings.repeat && !self.clip_on && self.drag.is_none() {
+                            let before = self.path.clone();
+                            self.play_queued(1, window, cx);
+                            // It was asked for by letting the last one play out, autoplay or not.
+                            if self.path != before {
+                                self.mpv_set("pause", json!(false));
+                                self.paused = false;
+                            }
+                        }
+                        return;
+                    }
                     "video-out-params" if self.path.is_none() => return,
                     "video-out-params" => {
                         // Display size after aspect correction. gpu-next rotates in the renderer,
@@ -1313,6 +1335,7 @@ impl Clipdat {
     /// Sets everything up for the video mpv is opening.
     fn show_file(&mut self, o: Opened, window: &mut Window, cx: &mut Context<Self>) {
         let p = o.path;
+        self.sync_queue(&p);
         (self.opened_at, self.last_activity) = (Instant::now(), Instant::now());
         self.swapping = (self.shown || self.swapping) && self.home_e <= 0.0;
         (self.shown, self.stopping, self.unreadable) = (false, false, false);
@@ -1724,7 +1747,7 @@ impl Clipdat {
         if !self.file_loaded {
             return;
         }
-        let rect = self.info.as_ref().filter(|_| self.clip_on && self.mode != Mode::Lossless).and_then(|i| {
+        let rect = self.info.as_ref().filter(|_| self.clip_on && !matches!(self.mode, Mode::Lossless | Mode::Audio)).and_then(|i| {
             let (w, h) = if i.rotated { (i.height, i.width) } else { (i.width, i.height) };
             let (x, y, w, h) = export::crop_rect(&self.settings.adv.crop, w, h)?;
             // mpv crops before it turns the picture.
@@ -2093,9 +2116,10 @@ impl Clipdat {
 
     /// Switch the advanced options to a preset.
     pub fn apply_adv(&mut self, adv: Adv) {
-        // The audio choice belongs to the recording, not the preset.
+        // The audio choice belongs to the recording, and the audio-only format to its own picker,
+        // not the preset.
         let cur = &self.settings.adv;
-        self.settings.adv = Adv { tracks: cur.tracks.clone(), mix: cur.mix, vols: cur.vols.clone(), ..adv };
+        self.settings.adv = Adv { tracks: cur.tracks.clone(), mix: cur.mix, vols: cur.vols.clone(), audio_format: cur.audio_format.clone(), ..adv };
         self.extra_stale = true;
     }
 
@@ -2109,6 +2133,23 @@ impl Clipdat {
 
     pub fn audio_kbps(&self) -> u32 {
         self.settings.adv.audio_kbps(self.audio_track_count())
+    }
+
+    /// Bitrate of an audio-only export, which is always a single stream.
+    pub fn audio_only_kbps(&self) -> u32 {
+        let a = &self.settings.adv;
+        let channels = match a.channels.as_str() {
+            "1" => 1,
+            "2" => 2,
+            _ => self.info.as_ref().and_then(|i| i.audio.first()).map_or(2, |t| t.channels.max(1)),
+        };
+        let pcm = a.sample_rate * channels * 16 / 1000;
+        match a.audio_format.as_str() {
+            "wav" => pcm,
+            // Game audio compresses to about 60%.
+            "flac" => pcm * 6 / 10,
+            _ => a.abitrate,
+        }
     }
 
     /// Length of the longest file this export makes.
@@ -2189,6 +2230,7 @@ impl Clipdat {
         match self.mode {
             Mode::Size => self.plan().size_mb,
             Mode::Lossless => self.total_duration() * i.map(|i| i.bitrate as f64).unwrap_or(40e6) / 8.0 / 1e6,
+            Mode::Audio => self.total_duration() * self.audio_only_kbps() as f64 / 8000.0,
             Mode::Quality => {
                 let h = if self.q_res > 0 { self.q_res } else { i.map(|i| i.height).unwrap_or(1080) };
                 planner::estimate_quality_mb(self.total_duration(), self.quality, self.codec, h)
@@ -2257,7 +2299,7 @@ impl Clipdat {
                 if self.q_res > 0 { self.q_res } else { i.map(|i| i.height).unwrap_or(0) },
                 if self.q_fps > 0 { self.q_fps as f64 } else { i.map(|i| i.fps).unwrap_or(0.0) },
             ),
-            Mode::Lossless => (0, 0.0),
+            Mode::Lossless | Mode::Audio => (0, 0.0),
         };
         let mut adv: Adv = self.settings.adv.clone();
         if self.mode == Mode::Size && (adv.rc == "cq" || adv.rc == "qp") {
@@ -2273,6 +2315,7 @@ impl Clipdat {
                 Mode::Size => "size",
                 Mode::Quality => "quality",
                 Mode::Lossless => "lossless",
+                Mode::Audio => "audio",
             }
             .into(),
             limit_mb: self.mb,
@@ -2304,6 +2347,11 @@ impl Clipdat {
         if self.path.is_none() || self.segs.is_empty() {
             return;
         }
+        if self.mode == Mode::Audio && self.audio_track_count() == 0 {
+            self.toast("This video has no sound to export", true);
+            cx.notify();
+            return;
+        }
         if self.mode == Mode::Size && !self.plan().ok {
             self.toast(format!("This clip is too long to look good at {} MB. Trim it or pick a bigger limit.", self.mb), true);
             cx.notify();
@@ -2317,8 +2365,13 @@ impl Clipdat {
             return;
         }
         let req = self.build_request(cx);
-        let name = req.name.clone();
-        let label = if self.mode == Mode::Lossless { "lossless".to_string() } else { format!("NVENC {}", self.codec.label()) };
+        // With its extension: an audio export isn't an .mp4.
+        let name = format!("{}.{}", req.name, export::extension(&req));
+        let label = match self.mode {
+            Mode::Lossless => "lossless".to_string(),
+            Mode::Audio => "audio".to_string(),
+            _ => format!("NVENC {}", self.codec.label()),
+        };
         let thumb = crate::fmt::nearest(&self.thumbs, self.segs[0].a + 1.0).map(|t| t.path.clone());
         let started = {
             let _g = backend::rt().enter();
@@ -2368,14 +2421,14 @@ impl Clipdat {
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            // Several make a queue.
+            multiple: true,
             prompt: Some("Open video".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(p) = paths.into_iter().next() {
-                    let _ = this.update_in(cx, |this, window, cx| this.open_file(p.to_string_lossy().into_owned(), window, cx));
-                }
+                let paths = paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                let _ = this.update_in(cx, |this, window, cx| this.open_queue(paths, window, cx));
             }
         })
         .detach();
@@ -2601,6 +2654,11 @@ impl Clipdat {
             return;
         }
         match k {
+            // Not while clipping: the parts would be gone.
+            "pagedown" if !self.clip_on => self.play_queued(1, window, cx),
+            "pageup" if !self.clip_on => self.play_queued(-1, window, cx),
+            "n" if shift && !ctrl && !self.clip_on => self.play_queued(1, window, cx),
+            "p" if shift && !ctrl && !self.clip_on => self.play_queued(-1, window, cx),
             "space" => self.toggle_pause(),
             "c" if !ctrl => self.set_clip_mode(!self.clip_on),
             "i" if self.clip_on => self.set_in(),
@@ -2652,6 +2710,83 @@ impl Clipdat {
         cx.notify();
     }
 
+    // ---------------------------------------------------------------- playlist
+
+    /// Opens several files as the queue, the first one now. A single file gets its folder.
+    pub fn open_queue(&mut self, paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let videos: Vec<String> = paths.iter().filter(|p| Self::video_ext_ok(Path::new(p))).cloned().collect();
+        let Some(first) = videos.first().or(paths.first()).cloned() else { return };
+        if videos.len() > 1 {
+            (self.queue, self.queue_at) = (videos, 0);
+        }
+        self.open_file(first, window, cx);
+    }
+
+    /// Keeps the queue when `p` is in it, or makes one from `p`'s folder.
+    fn sync_queue(&mut self, p: &str) {
+        if let Some(i) = self.queue.iter().position(|q| q == p) {
+            self.queue_at = i;
+            return;
+        }
+        self.queue = folder_videos(Path::new(p));
+        // The same file can be spelled differently ("c:\" and "C:/"), so look for its name.
+        let name = |q: &str| Path::new(q).file_name().map(|n| n.to_string_lossy().to_lowercase());
+        match self.queue.iter().position(|q| name(q) == name(p)) {
+            Some(i) => {
+                self.queue[i] = p.to_string();
+                self.queue_at = i;
+            }
+            None => {
+                self.queue.insert(0, p.to_string());
+                self.queue_at = 0;
+            }
+        }
+    }
+
+    /// The video `by` steps away in the queue, if there is one.
+    pub fn queued(&self, by: isize) -> Option<&String> {
+        self.path.as_ref()?;
+        self.queue.get(self.queue_at.checked_add_signed(by)?)
+    }
+
+    /// Previous (-1) or next (1) video. Back first goes to the start, like other players.
+    pub fn play_queued(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if by < 0 && self.time > 3.0 {
+            self.seek(0.0, true);
+            return;
+        }
+        match self.queued(by).cloned() {
+            Some(p) if Path::new(&p).is_file() => {
+                self.osd(crate::fmt::stem(&p));
+                self.open_file(p, window, cx);
+            }
+            Some(p) => {
+                // Moved or deleted since: drop it and try the one after.
+                self.queue.retain(|q| *q != p);
+                if let Some(i) = self.path.as_ref().and_then(|c| self.queue.iter().position(|q| q == c)) {
+                    self.queue_at = i;
+                }
+                self.play_queued(by, window, cx);
+            }
+            None if by > 0 => self.toast("That was the last video", false),
+            None => self.seek(0.0, true),
+        }
+        cx.notify();
+    }
+
+    /// Plays entry `i` of the queue.
+    pub fn play_queue_entry(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if i == self.queue_at {
+            return;
+        }
+        match self.queue.get(i).cloned() {
+            // `show_file` finds it in the queue and moves there.
+            Some(p) if Path::new(&p).is_file() => self.open_file(p, window, cx),
+            Some(_) => self.toast("That video isn't there anymore", true),
+            None => {}
+        }
+    }
+
     pub fn video_ext_ok(p: &Path) -> bool {
         p.extension()
             .and_then(|e| e.to_str())
@@ -2660,9 +2795,62 @@ impl Clipdat {
     }
 }
 
+/// The videos next to `p`, in the order Explorer shows them.
+fn folder_videos(p: &Path) -> Vec<String> {
+    let Some(dir) = p.parent() else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut v: Vec<std::path::PathBuf> =
+        entries.flatten().filter(|e| e.file_type().is_ok_and(|t| !t.is_dir())).map(|e| e.path()).filter(|f| Clipdat::video_ext_ok(f)).collect();
+    let name = |f: &std::path::PathBuf| f.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    v.sort_by(|a, b| natural_cmp(&name(a), &name(b)));
+    v.into_iter().map(|f| f.to_string_lossy().into_owned()).collect()
+}
+
+/// Compares names with their numbers as numbers: "clip 2" before "clip 10".
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, _) => return std::cmp::Ordering::Less,
+            (_, None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let num = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut s = String::new();
+                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
+                        s.push(c);
+                        it.next();
+                    }
+                    s
+                };
+                let (n, m) = (num(&mut a), num(&mut b));
+                let (n, m) = (n.trim_start_matches('0'), m.trim_start_matches('0'));
+                let o = n.len().cmp(&m.len()).then_with(|| n.cmp(m));
+                if o.is_ne() {
+                    return o;
+                }
+            }
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x.cmp(&y);
+                }
+                a.next();
+                b.next();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{free_spot, Seg};
+    use super::{free_spot, natural_cmp, Seg};
+
+    #[test]
+    fn names_sort_with_numbers_as_numbers() {
+        let mut v = vec!["clip 10.mp4", "clip 2.mp4", "clip 1.mp4", "b.mp4", "a.mp4"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["a.mp4", "b.mp4", "clip 1.mp4", "clip 2.mp4", "clip 10.mp4"]);
+    }
 
     #[test]
     fn new_parts_dont_overlap() {

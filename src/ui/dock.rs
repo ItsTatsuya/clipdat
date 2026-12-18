@@ -13,7 +13,11 @@ use super::{
     theme::*,
     widgets::*,
 };
-use crate::{backend::settings::Mode, fmt, planner::Look};
+use crate::{
+    backend::{export, settings::Mode},
+    fmt,
+    planner::Look,
+};
 
 /// The ruler above the film strip, and the strip.
 pub const RULER_H: f32 = 22.0;
@@ -164,6 +168,7 @@ impl Clipdat {
         }
         v.push(((Mode::Quality, 0.0), "Best quality".into()));
         v.push(((Mode::Lossless, 0.0), "Original".into()));
+        v.push(((Mode::Audio, 0.0), "Audio only".into()));
         v
     }
 
@@ -195,11 +200,14 @@ impl Clipdat {
             .items_center()
             .gap(px(12.))
             .child(if w >= 1180. {
-                let mut opts: Vec<_> = self.targets().into_iter().map(|(v, l)| (v, l, false)).collect();
-                opts.insert(opts.len() - 2, ((Mode::Size, -1.0), "".into(), false));
+                let silent = self.audio_track_count() == 0;
+                let mut opts: Vec<_> = self.targets().into_iter().map(|(v, l)| (v, l, v.0 == Mode::Audio && silent)).collect();
+                opts.insert(opts.len() - 3, ((Mode::Size, -1.0), "".into(), false));
                 self.seg("target", target, opts, false, cx, set).into_any_element()
             } else {
-                div().w(px(150.)).flex_none().child(self.dd("target-dd", self.targets().into_iter().map(|(v, l)| (v, Opt::new(l))).collect(), target, cx, set)).into_any_element()
+                let silent = self.audio_track_count() == 0;
+                let items = self.targets().into_iter().map(|(v, l)| (v, Opt::new(l).disabled_if(v.0 == Mode::Audio && silent, "This video has no sound"))).collect();
+                div().w(px(150.)).flex_none().child(self.dd("target-dd", items, target, cx, set)).into_any_element()
             })
             .when(self.mode == Mode::Quality, |d| {
                 d.child(
@@ -241,6 +249,23 @@ impl Clipdat {
         }
         let src = self.info.as_ref().map_or(1080, |i| i.height);
         let about = format!("About {} MB", fmt::mb(self.estimate_mb()));
+        if self.mode == Mode::Audio {
+            // A short clip's sound is far below a megabyte.
+            let mb = self.estimate_mb();
+            let about = if mb < 1.0 { format!("About {} KB", ((mb * 1000.0).round() as u64).max(1)) } else { about };
+            let format = export::AUDIO_FORMATS.iter().find(|f| f.0 == self.settings.adv.audio_format).map_or("mp3", |f| f.1).to_uppercase();
+            return div()
+                .ml(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(11.))
+                .whitespace_nowrap()
+                .font_features(tnum())
+                .child(icon("lanes", 19., text2()))
+                .child(format)
+                .when(words, |d| d.child(div().text_color(text2()).child(about)))
+                .into_any_element();
+        }
         let (height, steps, word) = match self.mode {
             Mode::Size if self.unmeasured() => return div().ml(px(8.)).whitespace_nowrap().text_color(text3()).child("Checking quality…").into_any_element(),
             Mode::Size => {
@@ -258,6 +283,7 @@ impl Clipdat {
                 (if self.q_res > 0 { self.q_res } else { src }, steps, about)
             }
             Mode::Lossless => (src, 4, about),
+            Mode::Audio => unreachable!("handled above"),
         };
         let color = if steps == 1 { red() } else { white() };
         div()
@@ -275,7 +301,7 @@ impl Clipdat {
 
     /// The clip's shape, next to the video.
     pub fn shape_switch(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(i) = self.info.as_ref().filter(|_| self.mode != Mode::Lossless) else { return div().into_any_element() };
+        let Some(i) = self.info.as_ref().filter(|_| !matches!(self.mode, Mode::Lossless | Mode::Audio)) else { return div().into_any_element() };
         let (_, top, bottom) = self.video_inset();
         // Phone videos are upright already.
         let (w, h) = if i.rotated { (i.height, i.width) } else { (i.width, i.height) };
