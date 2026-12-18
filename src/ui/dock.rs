@@ -26,6 +26,8 @@ const TILE_W: f32 = STRIP_H * 16.0 / 9.0;
 const HANDLE_W: f32 = 12.0;
 /// The column with the track names.
 const LABELS_W: f32 = 152.0;
+/// The overview bar under the timeline, for moving along it while zoomed in.
+pub const NAV_H: f32 = 16.0;
 
 pub const SIZES: [f64; 4] = [10.0, 20.0, 50.0, 500.0];
 
@@ -60,7 +62,7 @@ impl Clipdat {
                             .pt(px(10.))
                             .flex()
                             .child(self.labels(cx))
-                            .child(self.timeline(window, cx)),
+                            .child(div().flex_1().min_w(px(0.)).flex().flex_col().child(self.timeline(window, cx)).child(self.tl_nav(cx))),
                     )
                     .child(self.export_row(w, cx)),
             )
@@ -113,6 +115,12 @@ impl Clipdat {
             .when(total, |d| d.child(vline(24.).mr(px(6.))))
             .child(cut("in", "in", "Set start", "I", "Start this part at the playhead", cx, |t| t.set_in()))
             .child(cut("out", "out", "Set end", "O", "End this part at the playhead", cx, |t| t.set_out()))
+            .child(self.button("pstart", Some("prev"), "", false, cx, |this, _, _| this.go_to_part(false)).map(tip("Go to this part's start", &["Shift", "I"])))
+            .child(self.button("pend", Some("next"), "", false, cx, |this, _, _| this.go_to_part(true)).map(tip("Go to this part's end", &["Shift", "O"])))
+            .child(
+                self.button("ploop", Some("loop"), "", self.loop_part, cx, |this, _, _| this.toggle_loop())
+                    .map(tip(if self.loop_part { "Stop looping this part" } else { "Play this part over and over" }, &["L"])),
+            )
             .child(cut("seg", "plus", "Add part", "N", "Add another part of the recording to the clip", cx, |t| t.new_segment()))
             .child(div().flex_1())
             .when(total, |d| d.child(div().mr(px(4.)).whitespace_nowrap().text_color(text2()).child("Keep last")))
@@ -146,11 +154,10 @@ impl Clipdat {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(
-                                self.ib("zfit", "zoom", 19., 28., cx, |this, _, _| this.fit_timeline())
-                                    .map(tip("Show the whole recording. Scroll on the timeline to zoom, Shift+scroll to move along", &["0"])),
-                            )
-                            .child(div().flex_1().child(self.slider("zoom", self.zoom() as f32, Drag::Zoom, cx))),
+                            .gap(px(2.))
+                            .child(self.ib("zout", "minus", 17., 26., cx, |this, _, _| this.zoom_timeline(2.0, None)).map(tip("Zoom out. 0 shows the whole recording", &["-"])))
+                            .child(div().flex_1().child(self.slider("zoom", self.zoom() as f32, Drag::Zoom, cx)))
+                            .child(self.ib("zin", "plus", 17., 26., cx, |this, _, _| this.zoom_timeline(0.5, None)).map(tip("Zoom in. Scroll on the timeline works too", &["+"]))),
                     )
                     // Without room for waveforms the tracks are in a menu.
                     .when(self.lanes == 0 && n > 0, |d| d.child(div().ml(px(-6.)).child(self.audio_button(cx).h(px(30.)).max_w(px(LABELS_W - 8.))))),
@@ -368,8 +375,8 @@ impl Clipdat {
         div()
             .id("timeline")
             .relative()
-            .flex_1()
-            .min_w(px(0.))
+            .w_full()
+            .flex_none()
             .h(px(total_h))
             .cursor_pointer()
             .child(self.probe_el("timeline"))
@@ -425,6 +432,55 @@ impl Clipdat {
                     this.begin_drag(Drag::Timeline, ev.position.x, cx);
                 }),
             )
+    }
+
+    /// The whole recording in a thin bar, with the zoomed-in part of it as a handle to drag along.
+    /// A press beside the handle moves the view there. Only there while zoomed in.
+    fn tl_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let d = self.duration.max(0.001);
+        let (v0, span) = self.tl_view();
+        let on = self.glide("tl-nav-on", 0., self.tl_zoomed() as u8 as f32, 160);
+        let h = self.hover(&"tl-nav".into()).max(matches!(self.drag, Some(Drag::Pan { .. })) as u8 as f32);
+        let width = self.probe("tl-nav").map_or(0., |b| un(b.size.width));
+        let x_of = |t: f64| (t / d) as f32 * width;
+        let bar_h = 6. + 2. * h;
+        let top = (NAV_H - 4. - bar_h) / 2. + 4.;
+        let thumb_w = x_of(span).max(18.).min(width);
+        let thumb_x = x_of(v0).min(width - thumb_w).max(0.);
+        div()
+            .id("tl-nav")
+            .relative()
+            .w_full()
+            .h(px(NAV_H))
+            .flex_none()
+            .child(self.probe_el("tl-nav"))
+            .opacity(on)
+            .when(on > 0.01, |el| {
+                el.cursor_pointer()
+                    .map(self.hoverable("tl-nav".into()))
+                    .child(div().absolute().left_0().right_0().top(px(top)).h(px(bar_h)).rounded(px(bar_h / 2.)).bg(rgba_white(0x12)))
+                    // The parts, so it's clear where to go.
+                    .children(self.segs.iter().map(|g| {
+                        let (a, b) = (x_of(g.a), x_of(g.b));
+                        div().absolute().left(px(a)).w(px((b - a).max(2.))).top(px(top)).h(px(bar_h)).rounded(px(bar_h / 2.)).bg(rgba_white(0x30))
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(thumb_x))
+                            .w(px(thumb_w))
+                            .top(px(top))
+                            .h(px(bar_h))
+                            .rounded(px(bar_h / 2.))
+                            .bg(rgba_white((0x55 as f32 + 0x40 as f32 * h) as u8)),
+                    )
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        if this.tl_zoomed() {
+                            this.begin_pan(ev.position.x, cx);
+                        }
+                        cx.stop_propagation();
+                    }))
+            })
     }
 
     /// Where the mouse is in the timeline.

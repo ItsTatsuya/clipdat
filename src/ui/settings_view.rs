@@ -473,10 +473,13 @@ impl Clipdat {
         let clipping: &Keys = &[
             ("Clip mode on or off", &["C"]),
             ("Set start, set end", &["I", "O"]),
+            ("Go to the part's start, end", &["Shift", "I", "O"]),
+            ("Play the part over and over", &["L"]),
             ("Add a part", &["N"]),
             ("Remove the part", &["Del"]),
             ("Zoom the timeline", &["+", "-"]),
             ("Show the whole recording", &["0"]),
+            ("Move along the zoomed timeline", &["Shift", "Scroll"]),
             ("Options", &["E"]),
             ("Export", &["Ctrl", "E"]),
         ];

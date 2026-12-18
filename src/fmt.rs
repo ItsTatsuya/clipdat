@@ -17,6 +17,14 @@ pub fn long(t: f64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}.{c:02}") } else { format!("{m:02}:{s:02}.{c:02}") }
 }
 
+/// Like [`long`], with tenths of a second: the clock while it plays. Cut, not rounded, so it
+/// changes when the tenth does.
+pub fn tenths(t: f64) -> String {
+    let mut s = long((t.max(0.0) * 10.0).floor() / 10.0);
+    s.pop();
+    s
+}
+
 /// One decimal below 100 MB, truncated so 19.96 never reads as "20.0" against a 20 MB limit.
 pub fn mb(v: f64) -> String {
     if v < 100.0 { format!("{:.1}", (v * 10.0).floor() / 10.0) } else { format!("{}", v.round()) }
@@ -141,6 +149,9 @@ mod tests {
         assert_eq!(long(83.456), "01:23.46");
         assert_eq!(long(59.999), "01:00.00");
         assert_eq!(long(3599.999), "1:00:00.00");
+        assert_eq!(tenths(83.456), "01:23.4");
+        assert_eq!(tenths(59.999), "00:59.9");
+        assert_eq!(tenths(3600.05), "1:00:00.0");
         assert_eq!(mb(19.96), "19.9");
         assert_eq!(mb(5.04), "5.0");
         assert_eq!(days(1970, 1, 1), 0);

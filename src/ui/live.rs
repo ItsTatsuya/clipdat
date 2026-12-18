@@ -92,7 +92,7 @@ fn paint(app: &Entity<Clipdat>, window: &mut Window, cx: &mut App) {
                 window.paint_quad(fill(line(x - 1., 8., 2.), red()).corner_radii(px(1.)));
             }
         }
-        a.probe("dock-clock").map(|b| (b, fmt::long(a.time), tx(19.)))
+        a.probe("dock-clock").map(|b| (b, if a.paused { fmt::long(a.time) } else { fmt::tenths(a.time) }, tx(19.)))
     } else {
         if let Some(b) = a.probe("seek-fill") {
             let p = (a.time / a.duration.max(0.001)).clamp(0.0, 1.0) as f32;

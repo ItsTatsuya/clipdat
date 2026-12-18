@@ -39,7 +39,7 @@ pub const TITLEBAR_H: f32 = 60.0;
 /// The space around the video and the dock while clipping.
 pub const GAP: f32 = 18.0;
 /// The dock without waveforms, what they add to it, and the height of one.
-pub const DOCK_H: f32 = 222.0;
+pub const DOCK_H: f32 = 222.0 + super::dock::NAV_H;
 pub const LANES_GAP: f32 = 2.0;
 pub const LANE_H: f32 = 25.0;
 /// Ids of the bars in the export options. One per track; recorders make at most six.
@@ -164,6 +164,9 @@ pub enum Drag {
     Quality,
     AqStrength,
     Zoom,
+    /// Moves the zoomed timeline along by its overview bar. `grab` is how far into the visible
+    /// part the mouse went down, in seconds.
+    Pan { grab: f64 },
     TrackVolume(usize),
 }
 
@@ -284,7 +287,6 @@ pub struct Clipdat {
     pub paused: bool,
     pub volume: f64,
     pub muted: bool,
-    prev_t: f64,
     scrubbing: bool,
 
     // clip
@@ -375,6 +377,11 @@ pub struct Clipdat {
     /// The last video's picture stays up until the next one has its own.
     pub swapping: bool,
     primed: Option<Primed>,
+    /// The active part plays over and over (`L`), through mpv's A-B loop: exact, unlike watching
+    /// `time-pos`, which comes only once a second while the controls are hidden.
+    pub loop_part: bool,
+    /// The A-B loop mpv was last given.
+    looped: Option<(f64, f64)>,
     /// The recording under the mouse, and the wait before it loads.
     prime_task: Option<(String, Task<()>)>,
     /// Back on the start screen: stop the video once it's out of sight.
@@ -552,7 +559,6 @@ impl Clipdat {
             duration: 0.0,
             paused: true,
             muted: false,
-            prev_t: 0.0,
             scrubbing: false,
             clip_on: false,
             clip_tw: Tween::gentle(300),
@@ -605,6 +611,8 @@ impl Clipdat {
             shown: false,
             swapping: false,
             primed: None,
+            loop_part: false,
+            looped: None,
             prime_task: None,
             queue: Vec::new(),
             queue_at: 0,
@@ -838,7 +846,6 @@ impl Clipdat {
             self.time = t;
         }
         self.loose_time = Some((self.time, Instant::now()));
-        self.prev_t = self.time;
     }
 
     /// Draws the live layer again, or everything if that has its part of it.
@@ -875,11 +882,12 @@ impl Clipdat {
         if self.path.is_none() || (self.idle && self.idle_e >= 1.0) {
             (0, 0)
         } else if self.clip_e > 0.0 || self.clip_on || self.drag.is_some() {
-            // The line in the timeline to a third of a pixel, and hundredths of a second. Those are
-            // a blur while it plays: 25 of them a second look the same as all.
+            // The line in the timeline to a third of a pixel, and the clock: hundredths when paused,
+            // tenths while it plays. Hundredths are a blur then, and drawing them 25 times a second
+            // was most of what clip mode cost while playing.
             let wide = self.probe("timeline").map_or(0.0, |b| f32::from(b.size.width) as f64);
             let x = ((self.time - self.tl_view().0) / self.tl_view().1 * wide * 3.0) as i32 as i64;
-            let t = if self.paused { (self.time * 1000.0) as i64 } else { -1 - (self.time * 25.0) as i64 };
+            let t = if self.paused { (self.time * 1000.0) as i64 } else { -1 - (self.time * 10.0) as i64 };
             (crate::fmt::long(self.time).len() as i64, t << 24 ^ x)
         } else {
             let wide = self.probe("seek").map_or(0.0, |b| f32::from(b.size.width) as f64);
@@ -1012,7 +1020,6 @@ impl Clipdat {
                         }
                         if let Some(t) = data.as_f64().filter(|_| !self.scrubbing && self.loose_time.is_none()) {
                             self.time = t;
-                            self.loop_segment();
                             let view = self.tl_target();
                             self.follow_playhead();
                             if self.tl_target() != view {
@@ -1269,6 +1276,10 @@ impl Clipdat {
         match self.primed.take().filter(|f| f.opened.path == p) {
             Some(f) => {
                 m.stop_looping();
+                // Looping the first 0.2 s can leave mpv's audio stopped: the picture then plays on
+                // in silence. A seek to where it starts restarts the sound.
+                let at = f.opened.start.unwrap_or(0.0);
+                m.command_nowait(vec![json!("seek"), json!(at), json!("absolute+exact")]);
                 self.mpv_set("mute", json!(self.muted));
                 self.show_file(f.opened, window, cx);
                 (self.file_loaded, self.shown) = (f.loaded, f.ready);
@@ -1340,6 +1351,8 @@ impl Clipdat {
         self.swapping = (self.shown || self.swapping) && self.home_e <= 0.0;
         (self.shown, self.stopping, self.unreadable) = (false, false, false);
         self.listening = o.listen;
+        // A new file starts without mpv's A-B loop. Looping itself stays as it was chosen.
+        self.looped = None;
         self.path = Some(p.clone());
         self.label = crate::fmt::recording(&p, std::fs::metadata(&p).and_then(|m| m.modified()).ok());
         self.clip_after_load = None;
@@ -1368,7 +1381,6 @@ impl Clipdat {
         self.wish = Wish::default();
         (self.need, self.need_task) = (None, None);
         self.remember_folder(&p);
-        self.prev_t = self.time;
         if let Some(t) = o.start {
             self.toast(format!("Resumed at {}", crate::fmt::short(t)), false);
         }
@@ -1655,19 +1667,6 @@ impl Clipdat {
         window.toggle_fullscreen();
     }
 
-    /// Loop the active segment while playing in clip mode.
-    fn loop_segment(&mut self) {
-        let t = self.time;
-        if self.clip_on && !self.paused {
-            if let Some(g) = self.segs.get(self.act).copied() {
-                if self.prev_t < g.b && t >= g.b && t - self.prev_t < 1.0 {
-                    self.seek(g.a, true);
-                }
-            }
-        }
-        self.prev_t = self.time;
-    }
-
     /// Clip mode slides in once it's known how much room it needs.
     pub fn clip_ready(&self) -> bool {
         self.clip_on && self.shaping.is_none() && (self.info.is_some() || self.unreadable)
@@ -1911,6 +1910,58 @@ impl Clipdat {
             self.sheet_open = false;
         }
         self.clip_on = on;
+    }
+
+    /// Puts the playhead on the active part's start, or its end.
+    pub fn go_to_part(&mut self, end: bool) {
+        let Some(g) = self.segs.get(self.act).copied() else { return };
+        // A frame before the end, so the part's last picture shows instead of the next one.
+        let fps = self.info.as_ref().map_or(60.0, |i| i.fps).max(1.0);
+        let t = if end { (g.b - 1.0 / fps).max(g.a) } else { g.a };
+        let (v0, span) = self.tl_target();
+        if t < v0 || t > v0 + span {
+            self.set_tl_view(t - span / 2.0, span);
+        }
+        self.seek(t, true);
+    }
+
+    /// Plays the active part over and over, or stops doing so.
+    pub fn toggle_loop(&mut self) {
+        self.loop_part = !self.loop_part;
+        if self.loop_part {
+            if let Some(g) = self.segs.get(self.act).copied() {
+                if self.time < g.a || self.time >= g.b - 0.05 {
+                    self.seek(g.a, true);
+                }
+            }
+            self.osd("Looping this part");
+        } else {
+            self.osd("Loop off");
+        }
+    }
+
+    /// Starts moving the zoomed timeline from its overview bar: the visible part follows the mouse,
+    /// and a press beside it first centres it there.
+    pub fn begin_pan(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let t = self.frac("tl-nav", x) * self.duration.max(0.001);
+        let (v0, span) = self.tl_target();
+        let grab = if (v0..=v0 + span).contains(&t) { t - v0 } else { span / 2.0 };
+        self.begin_drag(Drag::Pan { grab }, x, cx);
+    }
+
+    /// Gives mpv the A-B loop that goes with the active part, when it changed.
+    pub fn sync_loop(&mut self) {
+        let want = self.segs.get(self.act).filter(|_| self.loop_part && self.clip_on && self.primed.is_none() && self.path.is_some()).map(|g| (g.a, g.b));
+        if want == self.looped {
+            return;
+        }
+        self.looped = want;
+        let (a, b) = match want {
+            Some((a, b)) => (json!(a), json!(b)),
+            None => (json!("no"), json!("no")),
+        };
+        self.mpv_set("ab-loop-a", a);
+        self.mpv_set("ab-loop-b", b);
     }
 
     pub fn set_in(&mut self) {
@@ -2562,6 +2613,10 @@ impl Clipdat {
                 self.changed(cx);
             }
             Drag::Zoom => self.set_zoom(self.frac("zoom", x)),
+            Drag::Pan { grab } => {
+                let span = self.tl_target().1;
+                self.set_tl_view(self.frac("tl-nav", x) * dur - grab, span);
+            }
             Drag::TrackVolume(i) => {
                 // Snaps to whole decibels, so the middle is exactly "unchanged".
                 let v = (self.frac(TRACK_VOLUME[i.min(TRACK_VOLUME.len() - 1)], x) * 2.0 - 1.0) * MAX_GAIN;
@@ -2661,8 +2716,11 @@ impl Clipdat {
             "p" if shift && !ctrl && !self.clip_on => self.play_queued(-1, window, cx),
             "space" => self.toggle_pause(),
             "c" if !ctrl => self.set_clip_mode(!self.clip_on),
+            "i" if self.clip_on && shift => self.go_to_part(false),
+            "o" if self.clip_on && shift => self.go_to_part(true),
             "i" if self.clip_on => self.set_in(),
             "o" if self.clip_on => self.set_out(),
+            "l" if self.clip_on && !ctrl => self.toggle_loop(),
             "n" if self.clip_on => self.new_segment(),
             "delete" if self.clip_on => self.delete_segment(self.act),
             "e" if ctrl => {

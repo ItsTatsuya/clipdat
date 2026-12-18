@@ -55,18 +55,20 @@ To change the logo, edit `assets/brand/logo.svg`, then run `pwsh scripts/make-ic
 
 ## Upgrading GPUI
 
-Two crates are copies with changes.
+GPUI comes through `gpui-kit` 1.0, which uses the crates `gpui`, `gpui_platform_windows` and `gpui_renderer_d3d11` (0.3.0). Three of them are copies with changes, in `vendor/`.
 
-`vendor/gpui-pre-d3d11` has one change: `CreateTargetForHwnd(hwnd, true)` instead of `false`. It makes GPUI's DirectComposition target topmost. Without it the whole UI disappears behind mpv's child window as soon as a video is open, and no test notices.
+`vendor/gpui_renderer_d3d11` has one change: `CreateTargetForHwnd(hwnd, true)` instead of `false`. It makes GPUI's DirectComposition target topmost. Without it the whole UI disappears behind mpv's child window as soon as a video is open, and no test notices.
 
-`vendor/gpui-pre-windows` draws on demand. The original invalidates every window on every refresh of the display, 144 times a second with nothing to show. The vsync thread now sleeps until something asks for a frame:
+`vendor/gpui_platform_windows` draws on demand. The original invalidates every window on every refresh of the display, 144 times a second with nothing to show. The vsync thread now sleeps until something asks for a frame:
 
 - `src/demand.rs` (new): who is awake and for how long. It still looks around once a second.
 - `platform.rs`: the vsync thread waits there, and draws the first frame after a sleep at once.
 - `window.rs`: implements `frame_waker` and `schedule_frame`, which GPUI already calls.
-- `events.rs`: messages that change how the window looks or where it is wake it too.
+- `events.rs`: messages that change how the window looks or where it is wake it too. Also `sync_mouse_for_hit_test`: `WM_NCHITTEST` arrives before the mouse move that would tell GPUI where the mouse is, so min/max/close were hit-tested for the old position.
 
-`build.rs` stops the build if a patched copy isn't used. After a `gpui-kit` update: copy the new crates from the cargo registry over `vendor/`, make the changes again, open a video to check that the controls show, and check that the process uses no CPU while the start screen is left alone.
+`vendor/gpui` (without its examples) has one change in `window.rs`: `reuse_paint` also brings along the window-control areas (min/max/close and the drag strip) of a cached view. Without it they're gone for every frame that only redraws `Live`, which is most frames during playback, and clicks on the window's buttons do nothing.
+
+Every change is marked `Clipdat`. `build.rs` stops the build if a patched copy isn't used. After a `gpui-kit` update: copy the new crates from the cargo registry over `vendor/` (diff the old copy against the crate it came from to get the changes), make the changes again, open a video to check that the controls show, check that the process uses no CPU while the start screen is left alone, and click minimize and maximize while a video plays.
 
 ## Compression quality
 
@@ -81,6 +83,8 @@ Fit to size was tuned with VMAF on 1080p60 game recordings (Overwatch, Deadlock)
 | H.264 NVENC rounds its average bitrate down to whole KiB per frame (491 kbps steps at 60 fps). Two steps within one clip, switched on a keyframe, fill the budget | `export::plan_rates` |
 | `-tune uhq` is worth about 5 points on HEVC and AV1. H.264 doesn't have it | `encoder_args` |
 | Constant quality (`-cq`) ties with VBR at equal size, but needs 2–3 passes to hit it | not used |
+| The measured need doesn't settle the resolution near the threshold: at about the same need, a Deadlock clip looked 4 points better at 1080p and an Overwatch clip 5 points better at 720p. When the neighbouring resolution is close, both are encoded on the probe stretches (p4, quarter-res multipass, which ranks them the same as p7) and scored with VMAF. Takes a few seconds, all trials at once | `planner::rival`, `export::best_rung` |
+| Rechecked (Dec 2026, RTX 4060 Ti, 10 MB): GOP 10–20 s, lookahead 32, 3× peak, 3 B-frames and 10-bit HEVC/AV1 all land within ±0.2 VMAF of the defaults. Turning temporal AQ off costs 1.7, spatial AQ costs 2.8 | `Adv::default` |
 
 Old against new defaults at 20 MB, H.264 (VMAF mean / mean of the worst 5%):
 
@@ -93,6 +97,8 @@ Old against new defaults at 20 MB, H.264 (VMAF mean / mean of the worst 5%):
 | Overwatch, 60 s | 48.6 / 23.8 | 58.2 / 40.9 |
 | Deadlock, 60 s | 70.5 / 54.0 | 76.2 / 59.2 |
 | Deadlock, 15 s | 91.0 / 82.1 | 96.4 / 86.3 |
+
+Deadlock, 30 s at 10 MB, H.264, through the app: 53.8 with the measured guess (720p), 64.6 after `best_rung` (1080p).
 
 `bench_export` (an ignored test) makes such exports from any recording through the real export path.
 
@@ -139,6 +145,7 @@ Animations go through `src/ui/anim.rs`. They are off when Windows' "Animation ef
 
 ## Known gaps
 
+- The dock shows the resolution the measurement suggests. When the export's own trial picks the other one, the job card shows what was made.
 - Lossless cuts from sources with B-frames come out about two frames long.
 - Lossless cuts are frame-exact through an MP4 edit list: the frames from the previous keyframe are kept but hidden. Players that ignore edit lists show them. In a merged lossless export, every segment after the first starts on its previous keyframe, because an edit list only works at the head of a file. Smart cut (re-encoding just the first GOP) isn't implemented.
 - Export uses NVENC only. AMD (AMF) and Intel (QSV) encoders are detected but not used yet.

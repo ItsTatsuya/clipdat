@@ -121,6 +121,24 @@ pub fn fit(need: Need, kbps: f64, codec: Codec, src: Source, wish: Wish) -> (u32
         .unwrap_or((480, 30))
 }
 
+/// The resolution next to `pick` that may well look better, when the measurement is too close
+/// to call. Footage with the same need can still prefer either: fine texture (Deadlock) holds up
+/// at 1080p where fast motion (Overwatch) wants 720p, about 4 VMAF points either way. The export
+/// then tries both on a few seconds of the clip (`export::best_rung`).
+pub fn rival(need: Need, kbps: f64, codec: Codec, src: Source, wish: Wish, pick: (u32, u32)) -> Option<(u32, u32)> {
+    let rungs = rungs(src, wish);
+    let full = rungs.first().map_or(60, |r| r.1);
+    // Under 1: the measurement says this resolution holds up.
+    let score = |(h, f): (u32, u32)| need.at(h, f <= 30 && full > 30) / kbps / stretch(codec, h);
+    let i = rungs.iter().position(|r| *r == pick)?;
+    // Only a different height at the same frame rate: H.264 rounds bitrates per frame, so a short
+    // trial at another frame rate wouldn't get the bits the real export does.
+    let same_fps = |r: &&(u32, u32)| r.1 == pick.1 && r.0 != pick.0;
+    let above = i.checked_sub(1).and_then(|j| rungs.get(j)).filter(same_fps).filter(|r| score(**r) <= 1.6);
+    let below = rungs.get(i + 1).filter(same_fps).filter(|_| score(pick) >= 0.6);
+    above.or(below).copied()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Look {
     Excellent,

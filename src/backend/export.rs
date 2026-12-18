@@ -368,41 +368,57 @@ fn audio_args(req: &ExportReq) -> Vec<String> {
         return out;
     }
     const LOUDNORM: &str = "loudnorm=I=-14:TP=-1.5:LRA=11";
+    let lossless = req.mode == "lossless";
     let mix = a.mixes(&tracks);
-    // A mix can't be stream copied, so it's encoded even if "copy" was picked earlier.
-    let copy = a.acodec == "copy" && !mix;
+    // The encoder for audio that can't be copied: as picked, or near transparent in Original.
+    let encode = |stream: &str| -> Vec<String> {
+        if lossless {
+            // The source's channels and sample rate stay. Only the bits the change needs are spent.
+            return vec![format!("-c:a{stream}"), s("aac"), format!("-b:a{stream}"), format!("{}k", a.abitrate.max(320))];
+        }
+        let acodec = if a.acodec == "copy" { s("aac") } else { a.acodec.clone() };
+        let mut v = vec![format!("-c:a{stream}"), acodec, format!("-b:a{stream}"), format!("{}k", a.abitrate)];
+        if a.channels != "src" {
+            v.extend([format!("-ac:a{stream}"), a.channels.clone()]);
+        }
+        let sr = if a.acodec == "libopus" { 48000 } else { a.sample_rate };
+        v.extend([format!("-ar:a{stream}"), s(sr)]);
+        v
+    };
     if mix {
+        // A mix can't be stream copied, so it's encoded even if "copy" was picked.
         let extra = if a.loudnorm { format!(",{LOUDNORM}") } else { String::new() };
         let fc = mix_graph(a, &tracks, |t| format!("[0:a:{t}]"), &extra, "[aout]");
         out.extend([s("-filter_complex"), fc, s("-map"), s("[aout]")]);
-    } else {
-        for (i, t) in tracks.iter().enumerate() {
-            out.extend([s("-map"), format!("0:a:{t}")]);
-            if !copy {
-                let mut f = Vec::new();
-                if a.volume(*t) != 0.0 {
-                    f.push(format!("volume={}dB", a.volume(*t)));
-                }
-                if a.loudnorm {
-                    f.push(s(LOUDNORM));
-                }
-                if !f.is_empty() {
-                    out.extend([format!("-filter:a:{i}"), f.join(",")]);
-                }
+        out.extend(encode(""));
+        return out;
+    }
+    // Original keeps every track as recorded unless its sound is changed.
+    let copy_all = a.acodec == "copy" || lossless;
+    let mut codecs = Vec::new();
+    for (i, t) in tracks.iter().enumerate() {
+        out.extend([s("-map"), format!("0:a:{t}")]);
+        let mut f = Vec::new();
+        if a.volume(*t) != 0.0 {
+            f.push(format!("volume={}dB", a.volume(*t)));
+        }
+        if a.loudnorm {
+            f.push(s(LOUDNORM));
+        }
+        // "Copy source" ignores volume and loudness, as it always has; Original honours them.
+        if a.acodec == "copy" && !lossless {
+            f.clear();
+        }
+        if !copy_all || !f.is_empty() {
+            if !f.is_empty() {
+                out.extend([format!("-filter:a:{i}"), f.join(",")]);
             }
+            codecs.extend(encode(&format!(":{i}")));
+        } else {
+            codecs.extend([format!("-c:a:{i}"), s("copy")]);
         }
     }
-    if copy {
-        out.extend([s("-c:a"), s("copy")]);
-    } else {
-        let acodec = if a.acodec == "copy" { s("aac") } else { a.acodec.clone() };
-        out.extend([s("-c:a"), acodec, s("-b:a"), format!("{}k", a.abitrate)]);
-        if a.channels != "src" {
-            out.extend([s("-ac"), a.channels.clone()]);
-        }
-        let sr = if a.acodec == "libopus" { 48000 } else { a.sample_rate };
-        out.extend([s("-ar"), s(sr)]);
-    }
+    out.extend(codecs);
     out
 }
 
@@ -762,11 +778,16 @@ fn claim_path(dir: &Path, name: &str, ext: &str) -> Result<PathBuf> {
 }
 
 /// Runs ffmpeg, reporting `out_time` progress in seconds.
-async fn run_ffmpeg(
+async fn run_ffmpeg(args: &[String], cancel: &mut watch::Receiver<bool>, on_progress: impl FnMut(f64, f64, f64)) -> Result<()> {
+    run_ffmpeg_log(args, cancel, on_progress).await.map(|_| ())
+}
+
+/// `run_ffmpeg`, returning what ffmpeg logged.
+async fn run_ffmpeg_log(
     args: &[String],
     cancel: &mut watch::Receiver<bool>,
     mut on_progress: impl FnMut(f64, f64, f64),
-) -> Result<()> {
+) -> Result<String> {
     let mut child = sidecar_cmd("ffmpeg")?
         .args(args)
         .stdout(std::process::Stdio::piped())
@@ -812,7 +833,7 @@ async fn run_ffmpeg(
                 let tail = tail[tail.len().saturating_sub(4)..].join("\n");
                 bail!("ffmpeg failed: {tail}");
             }
-            return Ok(());
+            return Ok(err_task.await.unwrap_or_default());
         }
         _ = cancel.changed() => {}
     }
@@ -976,7 +997,14 @@ async fn export_file(
         // Without a measurement the plan's guess stands.
         if let Some(need) = need {
             let src = Source { width: req.src_width, height: req.src_height, fps: req.src_fps };
-            let (h, f) = planner::fit(need, budget, codec_of(&req.codec), src, wish);
+            let pick = planner::fit(need, budget, codec_of(&req.codec), src, wish);
+            let (h, f) = match planner::rival(need, budget, codec_of(&req.codec), src, wish, pick) {
+                Some(other) => {
+                    report(Step { phase: "analyzing", ..Default::default() });
+                    best_rung(req, segs, tmp, cancel, budget, pick, other).await?
+                }
+                None => pick,
+            };
             (req.height, req.fps) = (h, f as f64);
         }
     }
@@ -1350,6 +1378,79 @@ async fn complexity(req: &ExportReq, segs: &[[f64; 2]], tmp: &Path, cancel: &mut
     Ok((bytes > 0).then(|| Need { kbps: bytes as f64 * 8.0 / 1000.0 / secs * kept, height }))
 }
 
+/// Of two resolutions at one frame rate, the one that looks better at `kbps`: each encodes the
+/// probe stretches, and VMAF scores them against the source at the larger size. `a` is kept on a
+/// near tie, and whenever the comparison can't be made. All trials run at once, in a few seconds.
+#[allow(clippy::too_many_arguments)]
+async fn best_rung(
+    req: &ExportReq,
+    segs: &[[f64; 2]],
+    tmp: &Path,
+    cancel: &mut watch::Receiver<bool>,
+    kbps: f64,
+    a: (u32, u32),
+    b: (u32, u32),
+) -> Result<(u32, u32)> {
+    // The picture would have to be turned or tone mapped like the export's to be compared.
+    if req.src_rotated || (req.adv.hdr == "tonemap" && req.src_hdr) || req.src_height == 0 {
+        return Ok(a);
+    }
+    let crop = crop_rect(&req.adv.crop, req.src_width, req.src_height);
+    let (sw, sh) = crop.map_or((req.src_width, req.src_height), |(_, _, w, h)| (w, h));
+    let top = a.0.max(b.0).min(sh);
+    let width = ((sw as f64 * top as f64 / sh.max(1) as f64) / 2.0).round() as u32 * 2;
+    let crop = crop.map_or(String::new(), |(x, y, w, h)| format!("crop={w}:{h}:{x}:{y},"));
+    let windows = probe_windows(segs);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).div_ceil(2 * windows.len()).max(1);
+    let mut trials = tokio::task::JoinSet::new();
+    for (k, rung) in [a, b].into_iter().enumerate() {
+        let mut r = req.clone();
+        (r.height, r.fps) = (rung.0, rung.1 as f64);
+        // Ranks resolutions like the slow settings do, in a third of the time.
+        (r.adv.preset, r.adv.multipass) = ("p4".into(), "qres".into());
+        for (i, w) in windows.iter().copied().enumerate() {
+            let (r, out, crop, mut cancel) = (r.clone(), tmp.join(format!("rung{k}_{i}.mp4")), crop.clone(), cancel.clone());
+            trials.spawn(async move {
+                let (mut args, vf) = decode_args(&r, w);
+                if !vf.is_empty() {
+                    args.extend([s("-vf"), vf.join(",")]);
+                }
+                args.extend([s("-map"), s("0:v:0"), s("-an")]);
+                args.extend(encoder_args(&r, kbps as u32));
+                args.push(out.to_string_lossy().into_owned());
+                run_ffmpeg(&args, &mut cancel, |_, _, _| {}).await?;
+                let size = format!("{width}:{top}");
+                let mut args = vec![s("-hide_banner"), s("-nostats"), s("-i"), out.to_string_lossy().into_owned()];
+                args.extend(input_args(w, &r.input));
+                args.extend([
+                    s("-lavfi"),
+                    format!(
+                        "[0:v]scale={size}:flags=bicubic,format=yuv420p,setpts=PTS-STARTPTS[d];\
+                         [1:v]{crop}scale={size}:flags=lanczos,format=yuv420p,fps={},setpts=PTS-STARTPTS[r];\
+                         [d][r]libvmaf=n_threads={threads}:n_subsample=3",
+                        out_fps(&r)
+                    ),
+                    s("-f"), s("null"), s("-"),
+                ]);
+                let log = run_ffmpeg_log(&args, &mut cancel, |_, _, _| {}).await?;
+                let score = log.lines().find_map(|l| l.split("VMAF score:").nth(1)?.trim().parse::<f64>().ok());
+                anyhow::Ok((k, score.map(|v| v * len(&w))))
+            });
+        }
+    }
+    let mut scores = [0.0; 2];
+    while let Some(done) = trials.join_next().await {
+        match done {
+            Ok(Ok((k, Some(v)))) => scores[k] += v,
+            Ok(Err(e)) if e.to_string() == "cancelled" => return Err(e),
+            // Dropping the set stops the other trials.
+            _ => return Ok(a),
+        }
+    }
+    let secs: f64 = windows.iter().map(len).sum();
+    Ok(if scores[1] > scores[0] + 0.5 * secs { b } else { a })
+}
+
 /// `complexity` on its own, for the export sheet. Dropping the future stops it.
 pub async fn measure(req: ExportReq) -> Option<Need> {
     static N: AtomicU64 = AtomicU64::new(0);
@@ -1709,6 +1810,28 @@ mod tests {
             r.adv.tracks = default_tracks(&crate::backend::media::probe(f[0]).await.unwrap().audio);
             run(&r).await;
         }
+    }
+
+    /// Original copies sound untouched, whatever codec the other modes use, and spends plenty of
+    /// bits on what it has to change.
+    #[test]
+    fn original_copies_audio() {
+        let mut r = ExportReq {
+            input: "in.mp4".into(), segments: vec![[0.0, 1.0]], mode: "lossless".into(), limit_mb: 0.0, codec: "h264".into(),
+            quality: 0.0, height: 0, fps: 0.0, video_kbps: 0, auto_fit: None, need: None, merge: false, out_dir: String::new(),
+            name: "x".into(), copy_clipboard: false, reveal: false, src_width: 1920, src_height: 1080, src_fps: 60.0,
+            audio_tracks: 2, src_hdr: false, src_pix_fmt: String::new(), src_rotated: false, adv: Adv { tracks: vec![0, 1], mix: false, ..Adv::default() },
+        };
+        let joined = |r: &ExportReq| audio_args(r).join(" ");
+        assert!(joined(&r).ends_with("-c:a:0 copy -c:a:1 copy"), "{}", joined(&r));
+        r.adv.set_volume(1, -6.0);
+        assert!(joined(&r).ends_with("-c:a:0 copy -c:a:1 aac -b:a:1 320k"), "{}", joined(&r));
+        r.adv.mix = true;
+        assert!(joined(&r).ends_with("-map [aout] -c:a aac -b:a 320k"), "{}", joined(&r));
+        // Other modes encode as picked.
+        r.mode = "quality".into();
+        r.adv.mix = false;
+        assert!(joined(&r).contains("-c:a:0 aac -b:a:0 128k -ac:a:0 2 -ar:a:0 48000"), "{}", joined(&r));
     }
 
     #[test]

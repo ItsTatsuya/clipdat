@@ -48,6 +48,7 @@ impl Render for Clipdat {
         #[cfg(debug_assertions)]
         let prof = prof::start();
         let has = self.path.is_some();
+        self.sync_loop();
         self.unhide();
         self.sync_home();
         self.clip_e = self.clip_tw.follow(has && self.clip_ready());
@@ -287,9 +288,14 @@ impl Clipdat {
     /// They're drawn last, above the settings and the clip options: GPUI hit-tests them like any
     /// other element, so whatever covered them (the settings' scrim did) took their clicks.
     fn captions(&self, window: &Window) -> impl IntoElement {
+        // The whole column is the system button; what shows is a chip like the app's other icon
+        // buttons, fading in on hover.
         let caption = |id: &'static str, name: &'static str, area: WindowControlArea, close: bool| {
+            let id = gpui::ElementId::from(id);
+            let h = self.hover(&id);
+            let (chip, fg) = if close { (red().opacity(0.9 * h), crate::ui::anim::mix(text2(), white(), h)) } else { (hover().opacity(h), crate::ui::anim::mix(text2(), text(), h)) };
             div()
-                .id(id)
+                .id(id.clone())
                 .w(px(CAPTION_W))
                 .h_full()
                 .flex()
@@ -298,8 +304,8 @@ impl Clipdat {
                 .window_control_area(area)
                 // Occlude so the video surface underneath never sees these clicks (it would toggle pause).
                 .occlude()
-                .hover(move |s| s.bg(if close { red().opacity(0.85) } else { rgba_white(0x18) }))
-                .child(icon(name, 17., text()))
+                .map(self.hoverable(id))
+                .child(div().size(px(34.)).rounded(px(12.)).flex().items_center().justify_center().bg(chip).child(icon(name, 16., fg)))
         };
         let max = if window.is_maximized() { "restore" } else { "max" };
         div()
