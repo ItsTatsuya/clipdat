@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::Event;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    sync::watch,
+    sync::{watch, Semaphore},
 };
 
 use super::{
@@ -65,6 +65,8 @@ pub struct Adv {
     pub keep_meta: bool,
     pub hwdec: bool,
     pub extra: String,
+    /// How fast the clip plays: 2 is twice as fast. Original can't change it.
+    pub speed: f64,
     /// A clip made of several parts of the picture (see `layout.rs`). `crop` is its shape then.
     /// Not saved: the settings keep which one of the library is in use.
     #[serde(skip)]
@@ -110,6 +112,7 @@ impl Default for Adv {
             keep_meta: false,
             hwdec: true,
             extra: String::new(),
+            speed: 1.0,
             layout: None,
         }
     }
@@ -181,6 +184,36 @@ impl Adv {
     }
 }
 
+/// The speed `req` is exported at: 1 in Original, which copies the streams.
+pub fn speed_of(req: &ExportReq) -> f64 {
+    if req.mode == "lossless" { 1.0 } else { clean_speed(req.adv.speed) }
+}
+
+/// A speed within what the filters handle; 1 for nonsense.
+pub fn clean_speed(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 { v.clamp(0.25, 4.0) } else { 1.0 }
+}
+
+fn changes_speed(speed: f64) -> bool {
+    (speed - 1.0).abs() > 1e-3
+}
+
+/// atempo filters that change the sound's speed by `speed` without changing its pitch. One
+/// atempo goes down to half speed.
+fn tempo(speed: f64) -> Option<String> {
+    if !changes_speed(speed) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut left = speed;
+    while left < 0.5 {
+        parts.push(s("atempo=0.5"));
+        left /= 0.5;
+    }
+    parts.push(format!("atempo={left:.4}"));
+    Some(parts.join(","))
+}
+
 /// Whether a track already contains the others ("Full mix").
 pub fn is_full_mix(t: &AudioTrack) -> bool {
     let t = t.title.to_lowercase();
@@ -248,7 +281,7 @@ pub fn listen(adv: &Adv, audio: &[AudioTrack]) -> Listen {
     }
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportReq {
     pub input: String,
@@ -302,6 +335,8 @@ pub struct JobEvent {
     pub fps: f64,
     pub speed: f64,
     pub message: String,
+    /// Of an error: what FFmpeg said.
+    pub detail: String,
     pub outputs: Vec<String>,
     pub bytes: u64,
     /// Lines and frame rate of the result, once known.
@@ -390,9 +425,13 @@ fn audio_args(req: &ExportReq) -> Vec<String> {
         v.extend([format!("-ar:a{stream}"), s(sr)]);
         v
     };
+    let tempo = tempo(speed_of(req));
     if mix {
         // A mix can't be stream copied, so it's encoded even if "copy" was picked.
-        let extra = if a.loudnorm { format!(",{LOUDNORM}") } else { String::new() };
+        let mut extra = if a.loudnorm { format!(",{LOUDNORM}") } else { String::new() };
+        if let Some(t) = &tempo {
+            extra.push_str(&format!(",{t}"));
+        }
         let fc = mix_graph(a, &tracks, |t| format!("[0:a:{t}]"), &extra, "[aout]");
         out.extend([s("-filter_complex"), fc, s("-map"), s("[aout]")]);
         out.extend(encode(""));
@@ -413,6 +452,10 @@ fn audio_args(req: &ExportReq) -> Vec<String> {
         // "Copy source" ignores volume and loudness, as it always has; Original honours them.
         if a.acodec == "copy" && !lossless {
             f.clear();
+        }
+        // A copied track can't change speed: it's encoded then.
+        if let Some(t) = &tempo {
+            f.push(t.clone());
         }
         if !copy_all || !f.is_empty() {
             if !f.is_empty() {
@@ -456,8 +499,12 @@ fn audio_only_args(req: &ExportReq, seg: [f64; 2], out: &str) -> Vec<String> {
     let mut args = global_args();
     args.extend(input_args(seg, &req.input));
     const LOUDNORM: &str = "loudnorm=I=-14:TP=-1.5:LRA=11";
+    let tempo = tempo(speed_of(req));
     if tracks.len() > 1 {
-        let extra = if a.loudnorm { format!(",{LOUDNORM}") } else { String::new() };
+        let mut extra = if a.loudnorm { format!(",{LOUDNORM}") } else { String::new() };
+        if let Some(t) = &tempo {
+            extra.push_str(&format!(",{t}"));
+        }
         let fc = mix_graph(a, &tracks, |t| format!("[0:a:{t}]"), &extra, "[aout]");
         args.extend([s("-filter_complex"), fc, s("-map"), s("[aout]")]);
     } else if let Some(t) = tracks.first() {
@@ -468,6 +515,9 @@ fn audio_only_args(req: &ExportReq, seg: [f64; 2], out: &str) -> Vec<String> {
         }
         if a.loudnorm {
             f.push(s(LOUDNORM));
+        }
+        if let Some(t) = &tempo {
+            f.push(t.clone());
         }
         if !f.is_empty() {
             args.extend([s("-filter:a"), f.join(",")]);
@@ -611,6 +661,14 @@ fn decode_args(req: &ExportReq, seg: [f64; 2]) -> (Vec<String>, Vec<String>) {
 
     let (ten_bit, scale_needed) = (ten_bit(req), scales_down(req));
     let mut vf: Vec<String> = Vec::new();
+    // First, so frames that are dropped anyway (a 120 fps recording at 60) don't go through the rest.
+    let speed = speed_of(req);
+    if changes_speed(speed) {
+        vf.push(format!("setpts=PTS/{speed:.4}"));
+    }
+    if let Some(fps) = new_fps(req) {
+        vf.push(format!("fps={fps}"));
+    }
     if gpu_frames {
         // 8-bit encodes reject the 10-bit or 4:2:2 / 4:4:4 frames such sources decode to.
         let to_8bit = !ten_bit && !matches!(req.src_pix_fmt.as_str(), "" | "yuv420p" | "yuvj420p" | "nv12");
@@ -640,9 +698,6 @@ fn decode_args(req: &ExportReq, seg: [f64; 2]) -> (Vec<String>, Vec<String>) {
             vf.push(format!("unsharp=5:5:{:.2}", a.sharpen));
         }
         vf.push(s(if ten_bit { "format=p010le" } else { "format=yuv420p" }));
-    }
-    if let Some(fps) = new_fps(req) {
-        vf.push(format!("fps={fps}"));
     }
     (args, vf)
 }
@@ -788,7 +843,7 @@ fn claim_path(dir: &Path, name: &str, ext: &str) -> Result<PathBuf> {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
             Ok(_) => return Ok(p),
             Err(_) if p.exists() => n += 1,
-            Err(e) => bail!("can't write to {}: {e}", dir.display()),
+            Err(e) => bail!("{CANT_WRITE}{}: {e}", dir.display()),
         }
     }
 }
@@ -826,7 +881,8 @@ async fn run_ffmpeg_log(
                 match k {
                     "fps" => fps = v.trim().parse().unwrap_or(fps),
                     "speed" => speed = v.trim().trim_end_matches('x').parse().unwrap_or(speed),
-                    "out_time_us" | "out_time_ms" => {
+                    // `out_time_ms` says the same once more.
+                    "out_time_us" => {
                         if let Ok(us) = v.trim().parse::<f64>() {
                             on_progress(us / 1_000_000.0, fps, speed);
                         }
@@ -846,8 +902,8 @@ async fn run_ffmpeg_log(
                     bail!("Your NVIDIA driver is too old to export. Update it to version 610 or newer.");
                 }
                 let tail: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).collect();
-                let tail = tail[tail.len().saturating_sub(4)..].join("\n");
-                bail!("ffmpeg failed: {tail}");
+                let tail = tail[tail.len().saturating_sub(16)..].join("\n");
+                bail!("{FFMPEG_FAILED}{tail}");
             }
             return Ok(err_task.await.unwrap_or_default());
         }
@@ -858,12 +914,49 @@ async fn run_ffmpeg_log(
     bail!("cancelled")
 }
 
+/// How errors about the folder for clips, and those from FFmpeg, start.
+const CANT_WRITE: &str = "can't write to ";
+const FFMPEG_FAILED: &str = "ffmpeg failed: ";
+
+/// An export's error in words that say what to do about it, and the technical details, if they
+/// help any further.
+fn explain(error: &str, req: &ExportReq) -> (String, String) {
+    let low = error.to_lowercase();
+    let has = |any: &[&str]| any.iter().any(|s| low.contains(s));
+    let ours = !error.starts_with(FFMPEG_FAILED);
+    let say = if has(&["no space left", "not enough space", "os error 112"]) {
+        "The disk is full. Free up some space, or pick another folder in Settings, Files".into()
+    } else if error.starts_with(CANT_WRITE) {
+        format!("Clips can't be saved in {}. Pick another folder in Settings, Files", req.out_dir)
+    } else if !Path::new(&req.input).is_file() {
+        "The recording isn't there anymore. It was moved, renamed or deleted".into()
+    } else if ours && error.ends_with('.') {
+        // Written for people already.
+        return (error.into(), String::new());
+    } else if ours && has(&["not found (run"]) {
+        "A part of Clipdat is missing. Install it again".into()
+    } else if !req.adv.extra.trim().is_empty()
+        && has(&["unrecognized option", "option not found", "splitting the argument list", "error parsing", "unable to parse", "undefined constant", "error setting option", "error applying encoder options"])
+    {
+        "FFmpeg doesn't accept the extra arguments. Check them at the bottom of More options".into()
+    } else if has(&["out of memory", "cannot allocate memory"]) {
+        "The graphics card ran out of memory. Close a game or another program, then export again".into()
+    } else if has(&["openencodesession", "no capable devices", "nvencodeapi", "nvcuda", "cuda_error", "incompatible client key", "no nvenc"]) {
+        "The graphics card couldn't make the clip. Close other programs that record or stream, then export again. If that doesn't help, update its driver".into()
+    } else if has(&["invalid data found", "moov atom", "error while decoding", "corrupt"]) {
+        "This part of the recording is damaged. Try a different part of it".into()
+    } else {
+        "The export didn't work. Try it once more, or with the Default preset in More options".into()
+    };
+    (say, error.strip_prefix(FFMPEG_FAILED).unwrap_or(error).to_string())
+}
+
 pub fn start(ui: smol::channel::Sender<Event>, jobs: &'static Jobs, req: ExportReq) -> Result<u64> {
     if req.segments.is_empty() {
-        bail!("nothing to export");
+        bail!("There's nothing to export");
     }
     if req.mode == "audio" && req.audio_tracks == 0 {
-        bail!("this video has no sound");
+        bail!("This video has no sound");
     }
     let id = jobs.next.fetch_add(1, Ordering::Relaxed) + 1;
     let (tx, rx) = watch::channel(false);
@@ -872,7 +965,12 @@ pub fn start(ui: smol::channel::Sender<Event>, jobs: &'static Jobs, req: ExportR
         let emit = |e: JobEvent| {
             let _ = ui.try_send(Event::Job(e));
         };
-        let result = run_job(id, &req, rx, &emit).await;
+        let result = async {
+            // Originals are only copied, and audio doesn't touch the graphics card.
+            let _turn = if matches!(req.mode.as_str(), "lossless" | "audio") { None } else { Some(turn(id, rx.clone(), &emit).await?) };
+            run_job(id, &req, rx, &emit).await
+        }
+        .await;
         jobs.cancel.lock().unwrap().remove(&id);
         match result {
             Ok((outputs, bytes)) => {
@@ -893,16 +991,32 @@ pub fn start(ui: smol::channel::Sender<Event>, jobs: &'static Jobs, req: ExportR
             }
             Err(e) => {
                 let cancelled = e.to_string() == "cancelled";
+                let (message, detail) = if cancelled { (e.to_string(), String::new()) } else { explain(&e.to_string(), &req) };
                 emit(JobEvent {
                     id,
                     state: if cancelled { "cancelled" } else { "error" }.into(),
-                    message: e.to_string(),
+                    message,
+                    detail,
                     ..Default::default()
                 });
             }
         }
     });
     Ok(id)
+}
+
+/// Waits until fewer than two other exports are encoding. They share one graphics card, so more at
+/// once finish no sooner, and the driver refuses encoders over its limit.
+async fn turn(id: u64, mut cancel: watch::Receiver<bool>, emit: &impl Fn(JobEvent)) -> Result<tokio::sync::SemaphorePermit<'static>> {
+    static TURNS: Semaphore = Semaphore::const_new(2);
+    if let Ok(t) = TURNS.try_acquire() {
+        return Ok(t);
+    }
+    emit(JobEvent { id, state: "running".into(), phase: "waiting".into(), ..Default::default() });
+    tokio::select! {
+        t = TURNS.acquire() => Ok(t?),
+        _ = cancel.changed() => bail!("cancelled"),
+    }
 }
 
 async fn run_job(
@@ -912,7 +1026,7 @@ async fn run_job(
     emit: &impl Fn(JobEvent),
 ) -> Result<(Vec<String>, u64)> {
     let out_dir = PathBuf::from(&req.out_dir);
-    tokio::fs::create_dir_all(&out_dir).await?;
+    tokio::fs::create_dir_all(&out_dir).await.map_err(|e| anyhow::anyhow!("{CANT_WRITE}{}: {e}", out_dir.display()))?;
     let tmp = std::env::temp_dir().join(format!("clipdat-job-{}-{id}", std::process::id()));
     tokio::fs::create_dir_all(&tmp).await?;
     let mut finals = Vec::new();
@@ -998,7 +1112,8 @@ async fn export_file(
         return Ok(size_of(file));
     }
 
-    let dur: f64 = segs.iter().map(len).sum();
+    // How long the file plays.
+    let dur: f64 = segs.iter().map(len).sum::<f64>() / speed_of(req);
     let limit = req.limit_mb * 1_000_000.0;
     let audio = req.adv.audio_kbps(req.audio_tracks);
     let budget = planner::size_kbps(dur, req.limit_mb, audio);
@@ -1016,7 +1131,7 @@ async fn export_file(
             let pick = planner::fit(need, budget, codec_of(&req.codec), src, wish);
             let (h, f) = match planner::rival(need, budget, codec_of(&req.codec), src, wish, pick) {
                 Some(other) => {
-                    report(Step { phase: "analyzing", ..Default::default() });
+                    report(Step { phase: "comparing", ..Default::default() });
                     best_rung(req, segs, tmp, cancel, budget, pick, other).await?
                 }
                 None => pick,
@@ -1050,7 +1165,9 @@ async fn export_file(
         // Done, unless there's clearly room left for a better picture. Footage that stays far below
         // the limit (a still desktop) already looks as good as it gets.
         let fill = last as f64 / limit;
-        if kept > 0 && (attempt > 0 || fill > 0.9 || fill < 0.55 || budget * dur * 125.0 < limit * 0.9) {
+        // Another full encode only pays when it brings a clearly better picture: from 85% full on,
+        // the last few percent of bitrate don't show.
+        if kept > 0 && (attempt > 0 || fill > 0.85 || fill < 0.55 || budget * dur * 125.0 < limit * 0.9) {
             break;
         }
         let want = if attempt == 0 { 0.97 } else { 0.94 };
@@ -1120,7 +1237,8 @@ fn plan_rates(req: &ExportReq, segs: &[[f64; 2]], aim: f64) -> Vec<Rate> {
     // Seconds that can still have the better bitrate.
     let mut room = high_share * segs.iter().map(len).sum::<f64>();
     let gop = req.adv.gop_sec.max(0.5);
-    let can_split = req.adv.vsync != "vfr" && req.adv.extra.trim().is_empty();
+    // A cut is in the clip's time, which a speed change moves away from the recording's.
+    let can_split = req.adv.vsync != "vfr" && req.adv.extra.trim().is_empty() && !changes_speed(speed_of(req));
     segs.iter()
         .map(|s| {
             let dur = len(s);
@@ -1267,7 +1385,7 @@ async fn encode(
             let args = segment_args(req, *seg, &target.to_string_lossy(), rates[i].kbps);
             let height = if req.mode == "audio" { 0 } else { out_height(req) };
             let on_progress = |t: f64, fps, speed| {
-                let progress = overall((t / len(seg)).min(1.0));
+                let progress = overall((t * speed_of(req) / len(seg)).min(1.0));
                 report(Step { phase, progress, fps, speed, height, out_fps: out_fps(req).round() as u32 });
             };
             let Err(e) = run_ffmpeg(&args, cancel, on_progress).await else { break };
@@ -1324,7 +1442,8 @@ fn codec_of(id: &str) -> Codec {
     }
 }
 
-/// Up to three short stretches spread over the footage.
+/// Up to three short stretches spread over the footage. They start on whole seconds, so moving
+/// an end of the clip a little often leaves them where they were, and measured already.
 fn probe_windows(segs: &[[f64; 2]]) -> Vec<[f64; 2]> {
     const LEN: f64 = 4.0;
     let total: f64 = segs.iter().map(len).sum();
@@ -1339,54 +1458,91 @@ fn probe_windows(segs: &[[f64; 2]]) -> Vec<[f64; 2]> {
                 }
                 hit
             })?;
-            let a = (seg[0] + t - LEN / 2.0).min(seg[1] - LEN).max(seg[0]);
+            let a = (seg[0] + t - LEN / 2.0).round().min(seg[1] - LEN).max(seg[0]);
             Some([a, (a + LEN).min(seg[1])])
         })
         .collect()
 }
 
+/// What a stretch was measured as: (bytes at a fixed quality, seconds), per file, stretch and
+/// settings. The dock measures while clipping and the export needs the same: it's done once.
+type ProbeKey = (String, [u64; 2], u32, bool, bool);
+
+fn probe_cell(key: ProbeKey) -> std::sync::Arc<tokio::sync::OnceCell<(u64, f64)>> {
+    static ALL: std::sync::LazyLock<Mutex<HashMap<ProbeKey, std::sync::Arc<tokio::sync::OnceCell<(u64, f64)>>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut all = ALL.lock().unwrap();
+    if all.len() > 256 {
+        all.clear();
+    }
+    all.entry(key).or_default().clone()
+}
+
+/// Encodes stretch `w` at a fixed quality: its size in bytes, and its length.
+async fn probe_window(req: &ExportReq, w: [f64; 2], height: u32, out: &Path, cancel: &mut watch::Receiver<bool>) -> Result<Option<(u64, f64)>> {
+    for gpu in [true, false] {
+        if gpu && !req.adv.hwdec {
+            continue;
+        }
+        let mut args = vec![s("-hide_banner"), s("-y"), s("-nostats")];
+        if gpu {
+            args.extend([s("-hwaccel"), s("cuda"), s("-hwaccel_output_format"), s("cuda")]);
+        }
+        args.push(s("-noautorotate"));
+        args.extend(input_args(w, &req.input));
+        let mut vf = if gpu { format!("scale_cuda=w=-2:h={height}:format=nv12") } else { format!("scale=-2:{height},format=yuv420p") };
+        if req.src_fps > 61.0 {
+            vf.push_str(",fps=60");
+        }
+        args.extend([s("-map"), s("0:v:0"), s("-vf"), vf]);
+        args.extend(["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "constqp", "-qp", "30", "-bf", "3", "-g", "300"].map(s));
+        args.push(out.to_string_lossy().into_owned());
+        match run_ffmpeg(&args, cancel, |_, _, _| {}).await {
+            Ok(()) => return Ok(Some((std::fs::metadata(out).map(|m| m.len()).unwrap_or(0), len(&w)))),
+            Err(e) if e.to_string() == "cancelled" => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
 /// Measures how many bits the footage needs, by encoding a few seconds of it at a fixed quality.
-/// Takes about a second. `None` if that didn't work (the estimate is used then).
+/// The stretches are encoded at once, in about a second. `None` if that didn't work (the estimate
+/// is used then).
 async fn complexity(req: &ExportReq, segs: &[[f64; 2]], tmp: &Path, cancel: &mut watch::Receiver<bool>) -> Result<Option<Need>> {
     let height = req.src_height.min(1080);
     if height == 0 {
         return Ok(None);
     }
-    let out = tmp.join("probe.h264");
+    let windows = probe_windows(segs);
+    let runs = windows.iter().enumerate().map(|(i, w)| {
+        let mut cancel = cancel.clone();
+        let out = tmp.join(format!("probe{i}.h264"));
+        let cell = probe_cell((req.input.clone(), [w[0].to_bits(), w[1].to_bits()], height, req.adv.hwdec, req.src_fps > 61.0));
+        async move {
+            // A failure isn't kept: it may have been a busy graphics card.
+            let got = cell
+                .get_or_try_init(|| async {
+                    match probe_window(req, *w, height, &out, &mut cancel).await {
+                        Ok(Some(m)) => Ok(m),
+                        Ok(None) => Err(None),
+                        Err(e) => Err(Some(e)),
+                    }
+                })
+                .await;
+            match got {
+                Ok(m) => Ok(Some(*m)),
+                Err(None) => Ok(None),
+                Err(Some(e)) => Err(e),
+            }
+        }
+    });
     let (mut bytes, mut secs) = (0, 0.0);
-    for w in probe_windows(segs) {
-        let mut ok = false;
-        for gpu in [true, false] {
-            if gpu && !req.adv.hwdec {
-                continue;
-            }
-            let mut args = vec![s("-hide_banner"), s("-y"), s("-nostats")];
-            if gpu {
-                args.extend([s("-hwaccel"), s("cuda"), s("-hwaccel_output_format"), s("cuda")]);
-            }
-            args.push(s("-noautorotate"));
-            args.extend(input_args(w, &req.input));
-            let mut vf = if gpu { format!("scale_cuda=w=-2:h={height}:format=nv12") } else { format!("scale=-2:{height},format=yuv420p") };
-            if req.src_fps > 61.0 {
-                vf.push_str(",fps=60");
-            }
-            args.extend([s("-map"), s("0:v:0"), s("-vf"), vf]);
-            args.extend(["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "constqp", "-qp", "30", "-bf", "3", "-g", "300"].map(s));
-            args.push(out.to_string_lossy().into_owned());
-            match run_ffmpeg(&args, cancel, |_, _, _| {}).await {
-                Ok(()) => {
-                    ok = true;
-                    break;
-                }
-                Err(e) if e.to_string() == "cancelled" => return Err(e),
-                Err(_) => {}
-            }
+    for r in futures::future::join_all(runs).await {
+        match r? {
+            Some((b, t)) => (bytes, secs) = (bytes + b, secs + t),
+            None => return Ok(None),
         }
-        if !ok {
-            return Ok(None);
-        }
-        bytes += std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-        secs += len(&w);
     }
     // A crop keeps only part of the picture, and needs only that part of the bits.
     let (w, h) = if req.src_rotated { (req.src_height, req.src_width) } else { (req.src_width, req.src_height) };
@@ -1418,6 +1574,12 @@ async fn best_rung(
     let crop = crop.map_or(String::new(), |(x, y, w, h)| format!("crop={w}:{h}:{x}:{y},"));
     let windows = probe_windows(segs);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).div_ceil(2 * windows.len()).max(1);
+    // Up to six encoders at once, of the twelve a GeForce driver allows: one export at a time.
+    static TRIALS: Semaphore = Semaphore::const_new(1);
+    let _turn = tokio::select! {
+        t = TRIALS.acquire() => t?,
+        _ = cancel.changed() => bail!("cancelled"),
+    };
     let mut trials = tokio::task::JoinSet::new();
     for (k, rung) in [a, b].into_iter().enumerate() {
         let mut r = req.clone();
@@ -1437,6 +1599,7 @@ async fn best_rung(
                 run_ffmpeg(&args, &mut cancel, |_, _, _| {}).await?;
                 let size = format!("{width}:{top}");
                 let mut args = vec![s("-hide_banner"), s("-nostats"), s("-i"), out.to_string_lossy().into_owned()];
+                // Decoded on the CPU: six at once wait for each other on the graphics card, and take longer.
                 args.extend(input_args(w, &r.input));
                 args.extend([
                     s("-lavfi"),
@@ -1467,13 +1630,42 @@ async fn best_rung(
     Ok(if scores[1] > scores[0] + 0.5 * secs { b } else { a })
 }
 
+/// Deletes scratch folders a crash left behind, in the background. Only old ones: another Clipdat
+/// may be working in a new one.
+pub fn sweep() {
+    std::thread::spawn(|| {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let ours = name.starts_with("clipdat-probe-") || name.starts_with("clipdat-job-");
+            let old = || e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 86_400));
+            if ours && e.file_type().is_ok_and(|t| t.is_dir()) && old() {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    });
+}
+
 /// `complexity` on its own, for the export sheet. Dropping the future stops it.
 pub async fn measure(req: ExportReq) -> Option<Need> {
     static N: AtomicU64 = AtomicU64::new(0);
     struct Scratch(PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if std::fs::remove_dir_all(&self.0).is_ok() {
+                return;
+            }
+            // Stopped halfway: ffmpeg was only just told to end, and holds its file for a moment.
+            let dir = std::mem::take(&mut self.0);
+            std::thread::spawn(move || {
+                for _ in 0..20 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                        return;
+                    }
+                }
+            });
         }
     }
     let tmp = Scratch(std::env::temp_dir().join(format!("clipdat-probe-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))));
@@ -1487,6 +1679,26 @@ mod tests {
     //! Real encodes against a sample file. Run with:
     //! CLIPDAT_BIN_DIR=bin CLIPDAT_SAMPLE=path/to/sample.mkv cargo test --release -- --nocapture --test-threads=1
     use super::*;
+
+    #[test]
+    fn errors_say_what_to_do() {
+        let mut r = ExportReq { input: std::env::current_exe().unwrap().to_string_lossy().into_owned(), out_dir: "X:/Clips".into(), ..Default::default() };
+        let say = |e: &str, r: &ExportReq| explain(e, r);
+        assert!(say("ffmpeg failed: av_interleaved_write_frame(): No space left on device", &r).0.contains("disk is full"));
+        assert_eq!(say("can't write to X:/Clips: The system cannot find the path specified. (os error 3)", &r).0, "Clips can't be saved in X:/Clips. Pick another folder in Settings, Files");
+        assert!(say("ffmpeg failed: OpenEncodeSessionEx failed: incompatible client key (21)", &r).0.contains("graphics card"));
+        // What FFmpeg said is kept, without our own prefix.
+        let (plain, detail) = say("ffmpeg failed: Something odd\nConversion failed!", &r);
+        assert!(!plain.to_lowercase().contains("ffmpeg") && !plain.contains("Conversion"));
+        assert_eq!(detail, "Something odd\nConversion failed!");
+        // Written for people already.
+        let own = "Your NVIDIA driver is too old to export. Update it to version 610 or newer.";
+        assert_eq!(say(own, &r), (own.into(), String::new()));
+        r.adv.extra = "-nonsense 1".into();
+        assert!(say("ffmpeg failed: Unrecognized option 'nonsense'.", &r).0.contains("extra arguments"));
+        r.input = "X:/gone.mp4".into();
+        assert!(say("ffmpeg failed: X:/gone.mp4: No such file or directory", &r).0.contains("isn't there anymore"));
+    }
 
     #[test]
     fn every_codec_gets_a_profile_it_has() {
@@ -1730,10 +1942,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A job's scratch folder is named after its id, and tests run at the same time.
+    fn job_id() -> u64 {
+        static N: AtomicU64 = AtomicU64::new(1_000);
+        N.fetch_add(1, Ordering::Relaxed)
+    }
+
     async fn run(r: &ExportReq) -> (Vec<String>, u64) {
         let (_tx, rx) = watch::channel(false);
         let t = std::time::Instant::now();
-        let out = run_job(1, r, rx, &|e: JobEvent| {
+        let out = run_job(job_id(), r, rx, &|e: JobEvent| {
             if e.phase != "encoding" && e.phase != "copying" {
                 eprintln!("  phase {} {:.0}%", e.phase, e.progress * 100.0);
             }
@@ -1848,6 +2066,22 @@ mod tests {
         r.mode = "quality".into();
         r.adv.mix = false;
         assert!(joined(&r).contains("-c:a:0 aac -b:a:0 128k -ac:a:0 2 -ar:a:0 48000"), "{}", joined(&r));
+    }
+
+    /// Frames that are dropped anyway don't go through the filters first.
+    #[test]
+    fn frames_are_dropped_before_filtering() {
+        let mut r = ExportReq {
+            input: "in.mp4".into(), segments: vec![[0.0, 1.0]], mode: "quality".into(), limit_mb: 0.0, codec: "h264".into(),
+            quality: 68.0, height: 720, fps: 60.0, video_kbps: 0, auto_fit: None, need: None, merge: false, out_dir: String::new(),
+            name: "x".into(), copy_clipboard: false, reveal: false, src_width: 1920, src_height: 1080, src_fps: 120.0,
+            audio_tracks: 0, src_hdr: false, src_pix_fmt: String::new(), src_rotated: false, adv: Adv { crop: "916".into(), speed: 2.0, ..Adv::default() },
+        };
+        let vf = decode_args(&r, [0.0, 1.0]).1;
+        assert_eq!(vf[..2], ["setpts=PTS/2.0000", "fps=60"], "{vf:?}");
+        assert!(vf[2].starts_with("crop="), "{vf:?}");
+        (r.src_fps, r.adv.speed) = (60.0, 1.0);
+        assert!(decode_args(&r, [0.0, 1.0]).1[0].starts_with("crop="));
     }
 
     #[test]
@@ -2079,7 +2313,7 @@ mod tests {
 
     async fn run_audio(req: &ExportReq) -> Result<Vec<String>> {
         let (_tx, rx) = watch::channel(false);
-        run_job(1, req, rx, &|_| {}).await.map(|(files, _)| files)
+        run_job(job_id(), req, rx, &|_| {}).await.map(|(files, _)| files)
     }
 
     /// A layout with every kind of part, fit to size and in best quality, joined from two parts.
@@ -2098,7 +2332,7 @@ mod tests {
         let mut l = Layout::new("916", info.aspect);
         l.fit_main();
         l.back = Back::Blur;
-        let fancy = Style { radius: 30.0, border: 8.0, border_color: 0xffffff, shadow: 24.0, opacity: 0.9 };
+        let fancy = Style { radius: 30.0, border: 8.0, border_color: 0xffffff, shadow: 24.0, opacity: 0.9, ..Style::default() };
         l.pieces.push(Piece { name: "Kill feed".into(), from: Rect::new(0.78, 0.04, 0.2, 0.11), to: Rect::new(0.1, 0.06, 0.8, 0.0), style: fancy, ..Piece::default() });
         l.pieces.push(Piece { name: "Minimap".into(), from: Rect::new(0.01, 0.75, 0.12, 0.21), to: Rect::new(0.3, 0.7, 0.4, 0.0), style: Style::default(), ..Piece::default() });
         // Turned and slanted both ways, traced, with a border and a shadow.
@@ -2112,7 +2346,12 @@ mod tests {
             out_rot: 6.0,
             out_skew: -10.0,
             mask: vec![[0.0, 0.0], [1.0, 0.1], [0.9, 1.0], [0.05, 0.8]],
+            ..Piece::default()
         });
+        // A line of text, with an outline and a coloured shadow.
+        let mut text = Piece::new_text("Clutch: 1v3, 100%", 0.1, 0.45);
+        text.style.shadow_color = 0xff0000;
+        l.pieces.push(text);
         for (mode, name) in [("size", "lay-size"), ("quality", "lay-q")] {
             let mut req = audio_req(&src, &info, &dir, "mp3", vec![[0.5, 2.5], [3.0, 5.0]]);
             (req.mode, req.name, req.height, req.fps, req.video_kbps) = (mode.into(), name.into(), 1080, 60.0, 6000);
@@ -2124,7 +2363,27 @@ mod tests {
             assert!((out.duration - 4.0).abs() < 0.2, "{mode}: {}", out.duration);
             assert!(std::fs::metadata(&files[0]).unwrap().len() <= 20_000_000);
         }
+        // Twice as fast and half as fast, both parts joined: 4 s of recording.
+        for (speed, mode) in [(2.0, "size"), (0.5, "quality")] {
+            let mut req = audio_req(&src, &info, &dir, "mp3", vec![[0.5, 2.5], [3.0, 5.0]]);
+            (req.mode, req.name, req.height, req.fps, req.video_kbps) = (mode.into(), format!("speed-{mode}"), 1080, 60.0, 6000);
+            req.adv = Adv { speed, ..Adv::default() };
+            let (_tx, rx) = watch::channel(false);
+            let (files, _) = run_job(78, &req, rx, &|_| {}).await.unwrap_or_else(|e| panic!("{speed}x: {e}"));
+            let (dur, _, _, v, a) = audio_of(&files[0]).await;
+            assert_eq!((v, a), (1, 1), "{speed}x");
+            assert!((dur - 4.0 / speed).abs() < 0.25, "{speed}x: {dur}");
+        }
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn tempo_chains_below_half() {
+        assert_eq!(tempo(1.0), None);
+        assert_eq!(tempo(2.0).as_deref(), Some("atempo=2.0000"));
+        assert_eq!(tempo(0.25).as_deref(), Some("atempo=0.5,atempo=0.5000"));
+        assert_eq!(clean_speed(0.0), 1.0);
+        assert_eq!(clean_speed(9.0), 4.0);
     }
 
     #[tokio::test]

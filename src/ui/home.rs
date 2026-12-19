@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use gpui::{div, img, prelude::*, AnyElement, Context, Div, ImgResourceLoader, ObjectFit, Resource, SharedString, Window};
+use gpui::{div, img, prelude::*, AnyElement, Context, Div, ObjectFit, Window};
 
 use super::{
     app::{Clipdat, GAP, TITLEBAR_H},
@@ -14,23 +14,34 @@ use crate::{backend::media::Recording, fmt};
 
 const CARDS_GAP: f32 = 14.;
 
-fn label(r: &Recording) -> fmt::Label {
-    fmt::recording(&r.path, Some(r.modified))
-}
-
-/// Whether a picture can be drawn right now. If not, it's being read and this view is drawn again
-/// once it's there.
-pub fn ready(path: &str, window: &mut Window, cx: &mut Context<Clipdat>) -> bool {
-    window.use_asset::<ImgResourceLoader>(&Resource::Path(Path::new(path).into()), cx).is_some()
-}
-
 impl Clipdat {
 
+/// A recording's title and time. Made at most once a minute ("5 min ago" moves on), not with
+/// every frame of every hover.
+fn label(&self, r: &Recording) -> fmt::Label {
+    let mut all = self.labels.borrow_mut();
+    if let Some((_, l)) = all.get(&r.path).filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(60)) {
+        return l.clone();
+    }
+    let l = fmt::recording(&r.path, Some(r.modified));
+    all.insert(r.path.clone(), (std::time::Instant::now(), l.clone()));
+    l
+}
+
 /// A still from the recording, with its length in the corner. It fades in when it's ready.
-fn still(&self, r: &Recording, radius: f32, big: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
-    let pic = r.poster.as_ref().and_then(|p| Still::get(p, big, window, cx));
+fn still(&self, key: (&'static str, usize), r: &Recording, radius: f32, big: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    // A card shows the small copy, if there is one.
+    let file = if big { r.poster.as_ref() } else { r.card.as_ref().or(r.poster.as_ref()) };
+    let pic = file.and_then(|p| {
+        let source = Still::poster(p, big, window);
+        let pic = Still::at(&source, window, cx);
+        self.stills.borrow_mut().insert(source);
+        pic
+    });
     let there = pic.is_some() as u8 as f32;
-    let e = self.glide(SharedString::from(format!("still-{radius}-{}", r.path)), there, there, 260);
+    // Per place on the screen, which is the same frame after frame: a key made of the path
+    // would be written out again for every card in every frame.
+    let e = self.glide_light(key, there, there, 260);
     div()
         .relative()
         .rounded(px(radius))
@@ -64,13 +75,31 @@ fn still(&self, r: &Recording, radius: f32, big: bool, window: &mut Window, cx: 
         // Comes up a little as it appears. On the way to a video it only fades.
         let rise = if leaving { 0. } else { 16. * (1. - self.home_e) };
         // Occluded, or the click that opens a recording would also pause it.
-        div().id("home").absolute().inset_0().occlude().bg(win()).opacity(self.home_e).child(match self.recents.split_first() {
+        div()
+            .id("home")
+            .absolute()
+            .inset_0()
+            .occlude()
+            // Occluded, the window's own drop target underneath never sees a drop here.
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                this.dropping = false;
+                let list = paths.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                this.open_queue(list, window, cx);
+            }))
+            .bg(win())
+            .opacity(self.home_e)
+            .child(match {
+                // Of the picked game. If the list has none of it anymore, everything shows.
+                let of_game: Vec<&Recording> = self.recents.iter().filter(|r| !self.game.is_empty() && self.label(r).title == self.game).collect();
+                if of_game.is_empty() { self.recents.iter().collect() } else { of_game }
+            }
+            .split_first()
+            {
             None => self.nothing_yet(cx).into_any_element(),
             Some((latest, rest)) => {
                 // Tall enough to enjoy, short enough to show that there is more below.
                 let hero = (h - TITLEBAR_H - 250.).clamp(270., 500.);
                 let cols = ((w - 2. * GAP) / 300.).floor().clamp(2., 6.) as u16;
-                let rest: Vec<&Recording> = rest.iter().filter(|r| self.game.is_empty() || label(r).title == self.game).collect();
                 // Those out of sight keep their place, but nothing is drawn there.
                 // The first is always drawn, as the measure for the others.
                 let first = self.probe("card").map(|b| (un(b.origin.y), un(b.size.height)));
@@ -87,7 +116,7 @@ fn still(&self, r: &Recording, radius: f32, big: bool, window: &mut Window, cx: 
                     .child(self.filter_row(w >= 900., cx))
                     .child(
                         div().grid().grid_cols(cols).gap(px(CARDS_GAP)).children(
-                            rest.into_iter().enumerate().map(|(i, r)| if seen(i) { self.card(i, r, window, cx) } else { div().h(px(tall)).into_any_element() }),
+                            rest.iter().enumerate().map(|(i, r)| if seen(i) { self.card(i, r, window, cx) } else { div().h(px(tall)).into_any_element() }),
                         ),
                     );
                 self.scroller("recents", div().id("recents").absolute().top(px(TITLEBAR_H + rise)).bottom_0().left_0().right_0(), list).into_any_element()
@@ -98,18 +127,41 @@ fn still(&self, r: &Recording, radius: f32, big: bool, window: &mut Window, cx: 
     }
 
     fn open_recent(&mut self, path: &str, clip: Option<f64>, window: &mut Window, cx: &mut Context<Self>) {
-        if !Path::new(path).is_file() {
-            self.toast("That recording isn't there anymore", true);
-            self.load_recents(cx);
-        } else if let Some(secs) = clip {
-            self.open_and_clip(path.to_string(), secs, window, cx);
-        } else {
-            self.open_file(path.to_string(), window, cx);
+        // The one the mouse rests on is loaded already, so it's there.
+        if self.primed.as_ref().is_some_and(|p| p.path() == path) {
+            return self.open_recent_now(path.to_string(), clip, window, cx);
+        }
+        // A look at the disk, away from the interface: it may be a slow drive.
+        let path = path.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let there = cx.background_executor().spawn({
+                let p = path.clone();
+                async move { Path::new(&p).is_file() }
+            });
+            let there = there.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if there {
+                    this.open_recent_now(path, clip, window, cx);
+                } else {
+                    this.toast("That recording isn't there anymore", true);
+                    this.recents_seen = None;
+                    this.load_recents(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_recent_now(&mut self, path: String, clip: Option<f64>, window: &mut Window, cx: &mut Context<Self>) {
+        match clip {
+            Some(secs) => self.open_and_clip(path, secs, window, cx),
+            None => self.open_file(path, window, cx),
         }
     }
 
     fn latest(&self, r: &Recording, height: f32, narrow: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let l = label(r);
+        let l = self.label(r);
         let mut facts = vec![l.when];
         if r.duration > 0.0 {
             facts.push(if r.duration < 90.0 { format!("{:.0} s", r.duration) } else { format!("{:.0} min", r.duration / 60.0) });
@@ -130,7 +182,7 @@ fn still(&self, r: &Recording, radius: f32, big: bool, window: &mut Window, cx: 
             .flex()
             .children(panel_face(20.))
             .child(
-                self.still(r, 14., true, window, cx)
+                self.still(("latest-still", 0), r, 14., true, window, cx)
                     .id("latest")
                     .flex_1()
                     .min_w(px(0.))
@@ -149,9 +201,10 @@ fn still(&self, r: &Recording, radius: f32, big: bool, window: &mut Window, cx: 
                     .pb(px(6.))
                     .flex()
                     .flex_col()
-                    .child(div().text_color(text2()).child("Latest recording"))
-                    .child(div().mt(px(6.)).mb(px(5.)).text_size(tx(25.)).line_height(tx(32.)).overflow_hidden().line_clamp(2).child(l.title))
-                    .child(div().text_color(text2()).child(facts.join(" · ")))
+                    // Short, the title stays and what's around it gives way.
+                    .when(height >= 330., |d| d.child(div().text_color(text2()).child("Latest recording")))
+                    .child(div().flex_none().when(height >= 330., |d| d.mt(px(6.))).mb(px(5.)).text_size(tx(25.)).line_height(tx(32.)).overflow_hidden().line_clamp(if height >= 330. { 2 } else { 1 }).child(l.title))
+                    .child(div().text_color(text2()).when(height < 330., |d| d.whitespace_nowrap().overflow_hidden().text_ellipsis()).child(facts.join(" · ")))
                     .child(div().flex_1())
                     .when(height >= 330., |d| d.child(div().mb(px(10.)).text_color(text2()).child("Clip the end of it")))
                     .child(self.seg(
@@ -181,7 +234,7 @@ fn still(&self, r: &Recording, radius: f32, big: bool, window: &mut Window, cx: 
     fn filter_row(&self, show_dir: bool, cx: &mut Context<Self>) -> Div {
         // The games in the list. Names that aren't a recorder's would each be a filter for one video.
         let mut games: Vec<(String, usize)> = Vec::new();
-        for l in self.recents.iter().skip(1).map(label).filter(|l| l.known) {
+        for l in self.recents.iter().map(|r| self.label(r)).filter(|l| l.known) {
             match games.iter_mut().find(|(g, _)| *g == l.title) {
                 Some((_, n)) => *n += 1,
                 None => games.push((l.title, 1)),
@@ -209,7 +262,7 @@ fn still(&self, r: &Recording, radius: f32, big: bool, window: &mut Window, cx: 
     }
 
     fn card(&self, i: usize, r: &Recording, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let l = label(r);
+        let l = self.label(r);
         let (path, hovered) = (r.path.clone(), r.path.clone());
         let h = self.hover(&("rec", i).into());
         div()
@@ -229,7 +282,7 @@ fn still(&self, r: &Recording, radius: f32, big: bool, window: &mut Window, cx: 
             .child(
                 div()
                     .relative()
-                    .child(self.still(r, 13., window.viewport_size().width > px(2600.), window, cx).w_full().h(px(160.)))
+                    .child(self.still(("card-still", i), r, 13., window.viewport_size().width > px(2600.), window, cx).w_full().h(px(160.)))
                     .child(div().px(px(6.)).pt(px(10.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(l.title))
                     .child(div().px(px(6.)).pt(px(1.)).pb(px(4.)).text_size(tx(13.5)).text_color(text2()).child(l.when)),
             )
@@ -238,7 +291,10 @@ fn still(&self, r: &Recording, radius: f32, big: bool, window: &mut Window, cx: 
     }
 
     fn nothing_yet(&self, cx: &mut Context<Self>) -> Div {
-        let dir = self.settings.recordings_folder().to_string_lossy().into_owned();
+        let folder = self.settings.recordings_folder();
+        // As of the last look at it (`load_recents`).
+        let gone = self.recents_seen.as_ref().is_some_and(|(d, s)| *d == folder && s.iter().any(|(p, at)| *p == folder && at.is_none()));
+        let dir = folder.to_string_lossy().into_owned();
         div()
             .size_full()
             .flex()
@@ -247,9 +303,13 @@ fn still(&self, r: &Recording, radius: f32, big: bool, window: &mut Window, cx: 
             .justify_center()
             .gap(px(8.))
             .child(icon("film", 46., text3()))
-            .child(div().mt(px(8.)).text_size(tx(22.)).child(if self.recents_loading { "Looking for recordings…" } else { "Drop a video here" }))
+            .child(div().mt(px(8.)).text_size(tx(22.)).child(if self.recents_loading { "Looking for recordings…" } else if gone { "Folder not found" } else { "Drop a video here" }))
             .when(!self.recents_loading, |d| {
-                d.child(div().text_color(text2()).child(format!("There are no videos in {dir}"))).child(
+                d.child(div().text_color(text2()).child(if gone {
+                    format!("{dir} was moved or deleted, or its drive isn't connected")
+                } else {
+                    format!("There are no videos in {dir}")
+                })).child(
                     div().mt(px(12.)).child(self.button("rec-dir", Some("folder"), "Choose your recordings folder", false, cx, |this, w, cx| this.choose_recordings_dir(w, cx))),
                 )
             })

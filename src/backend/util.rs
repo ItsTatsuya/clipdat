@@ -22,6 +22,8 @@ pub fn sidecar(name: &str) -> Result<PathBuf> {
 
 /// A command for a sidecar that never flashes a console window.
 pub fn sidecar_cmd(name: &str) -> Result<tokio::process::Command> {
+    crate::perf::SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::perf::perf!("spawn {name}");
     let mut c = tokio::process::Command::new(sidecar(name)?);
     // No stdin: ffmpeg would read keystrokes from it as commands.
     c.creation_flags(0x0800_0000).kill_on_drop(true).stdin(std::process::Stdio::null());
@@ -42,7 +44,7 @@ pub fn open_folder(path: &std::path::Path) {
 pub fn open_default_apps_settings() {
     use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", "ms-settings:defaultapps?registeredAppUser=Clipdat"])
+        .args(["/C", "start", "", &format!("ms-settings:defaultapps?registeredAppUser={}", crate::channel::NAME_URL)])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .spawn();
 }
@@ -459,29 +461,30 @@ pub const VIDEO_EXT: &[&str] = &[
 /// Registers Clipdat as a video player for the current user (HKCU, no admin needed),
 /// so it shows up in Windows Settings → Default apps.
 pub fn register_file_types() -> Result<()> {
+    use crate::channel::{EXE, NAME, PROG_ID};
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let classes = hkcu.open_subkey_with_flags("Software\\Classes", winreg::enums::KEY_ALL_ACCESS)?;
-    let (prog, _) = classes.create_subkey("Clipdat.Video")?;
-    prog.set_value("", &"Video (Clipdat)")?;
+    let (prog, _) = classes.create_subkey(PROG_ID)?;
+    prog.set_value("", &format!("Video ({NAME})"))?;
     prog.create_subkey("DefaultIcon")?.0.set_value("", &format!("\"{exe}\",0"))?;
     prog.create_subkey("shell\\open\\command")?.0.set_value("", &format!("\"{exe}\" \"%1\""))?;
-    let (caps, _) = hkcu.create_subkey("Software\\Clipdat\\Capabilities")?;
-    caps.set_value("ApplicationName", &"Clipdat")?;
+    let (caps, _) = hkcu.create_subkey(format!("Software\\{NAME}\\Capabilities"))?;
+    caps.set_value("ApplicationName", &NAME)?;
     caps.set_value("ApplicationDescription", &"Video player and clipper")?;
     let (assoc, _) = caps.create_subkey("FileAssociations")?;
     for ext in VIDEO_EXT {
-        assoc.set_value(format!(".{ext}"), &"Clipdat.Video")?;
+        assoc.set_value(format!(".{ext}"), &PROG_ID)?;
         let (owp, _) = classes.create_subkey(format!(".{ext}\\OpenWithProgids"))?;
-        owp.set_value("Clipdat.Video", &"")?;
+        owp.set_value(PROG_ID, &"")?;
     }
-    let (app, _) = classes.create_subkey("Applications\\clipdat.exe")?;
+    let (app, _) = classes.create_subkey(format!("Applications\\{EXE}"))?;
     app.create_subkey("shell\\open\\command")?.0.set_value("", &format!("\"{exe}\" \"%1\""))?;
     let (types, _) = app.create_subkey("SupportedTypes")?;
     for ext in VIDEO_EXT {
         types.set_value(format!(".{ext}"), &"")?;
     }
-    hkcu.create_subkey("Software\\RegisteredApplications")?.0.set_value("Clipdat", &"Software\\Clipdat\\Capabilities")?;
+    hkcu.create_subkey("Software\\RegisteredApplications")?.0.set_value(NAME, &format!("Software\\{NAME}\\Capabilities"))?;
     Ok(())
 }

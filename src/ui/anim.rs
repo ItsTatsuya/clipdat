@@ -95,6 +95,19 @@ pub struct Glides {
     hovered: HashSet<ElementId>,
     frame: u64,
     busy: bool,
+    /// Only small fades are under way (see `get_light`).
+    light: bool,
+}
+
+/// When the next frame is wanted.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Next {
+    /// Nothing moves.
+    Idle,
+    /// Something small fades: about 60 frames a second are enough to see it.
+    Soon,
+    /// Something moves: at the screen's own pace.
+    Now,
 }
 
 fn hover_key(id: &ElementId) -> ElementId {
@@ -112,9 +125,26 @@ impl Glides {
         v
     }
 
+    /// `get`, for a small fade (a hover, a picture appearing): its frames come at about 60 a
+    /// second, not with every refresh of a fast screen. Each frame draws the whole interface again,
+    /// and the mouse crossing a row of cards starts one fade after another.
+    pub fn get_light(&mut self, key: ElementId, first: f32, to: f32, ms: u64) -> f32 {
+        let frame = self.frame;
+        let (g, seen) = self.all.entry(key).or_insert_with(|| (Glide::new(first, ms), frame));
+        *seen = frame;
+        let v = g.follow(to);
+        self.light |= g.animating();
+        v
+    }
+
     /// Asks for another frame, for something that is timed in another way.
     pub fn keep_going(&mut self) {
         self.busy = true;
+    }
+
+    /// `keep_going` at the pace of `get_light`.
+    pub fn keep_light(&mut self) {
+        self.light = true;
     }
 
     pub fn set_hover(&mut self, id: ElementId, on: bool) {
@@ -128,18 +158,22 @@ impl Glides {
     /// 0 to 1: how far the mouse is "over" this element.
     pub fn hover(&mut self, id: &ElementId) -> f32 {
         let on = self.hovered.contains(id);
-        self.get(hover_key(id), 0.0, on as u8 as f32, 120)
+        self.get_light(hover_key(id), 0.0, on as u8 as f32, 120)
     }
 
     /// Call once everything is built: forgets elements that are gone, so they start over when they
-    /// come back. Returns whether another frame is needed.
-    pub fn end_frame(&mut self) -> bool {
+    /// come back. Returns when another frame is needed.
+    pub fn end_frame(&mut self) -> Next {
         let frame = self.frame;
         self.all.retain(|_, (_, seen)| *seen == frame);
         let all = &self.all;
         self.hovered.retain(|id| all.contains_key(&hover_key(id)));
         self.frame += 1;
-        std::mem::take(&mut self.busy)
+        match (std::mem::take(&mut self.busy), std::mem::take(&mut self.light)) {
+            (true, _) => Next::Now,
+            (false, true) => Next::Soon,
+            _ => Next::Idle,
+        }
     }
 }
 
@@ -186,7 +220,7 @@ mod tests {
     fn elements_that_left_start_over() {
         let mut g = Glides::default();
         assert_eq!(g.get("a".into(), 1.0, 1.0, 50), 1.0);
-        assert!(!g.end_frame());
+        assert_eq!(g.end_frame(), Next::Idle);
         // Still known, so `first` doesn't count anymore.
         assert_eq!(g.get("a".into(), 7.0, 1.0, 50), 1.0);
         g.end_frame();

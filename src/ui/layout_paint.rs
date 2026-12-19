@@ -2,7 +2,7 @@
 //! lie turned or slanted in the recording, parts cut to a traced outline, and parts turned or
 //! slanted on the clip. They follow what `backend::layout` asks FFmpeg for.
 
-use image::{imageops, Rgba, RgbaImage};
+use image::{imageops, GrayImage, Luma, Rgba, RgbaImage};
 
 use crate::backend::layout::{edge_distance, inside, Piece, Tilt};
 
@@ -36,12 +36,12 @@ pub fn card(raw: &RgbaImage, p: &Piece, tw: u32, th: u32, k: f64) -> RgbaImage {
     let border = [((border >> 16) & 255) as f32, ((border >> 8) & 255) as f32, (border & 255) as f32];
 
     let mut out = RgbaImage::new(ow, oh);
-    for (x, y, px) in out.enumerate_pixels_mut() {
+    let draw = |x: u32, y: u32, px: &mut [u8]| {
         let (u, v) = tilt.invert((x as f64 + 0.5 - ox, y as f64 + 0.5 - oy));
         // In the part itself, from its top left.
         let (u, v) = (u + tw / 2.0, v + th / 2.0);
         if u < -b - 1.0 || v < -b - 1.0 || u > tw + b + 1.0 || v > th + b + 1.0 {
-            continue;
+            return;
         }
         // How far inside the part, and inside the border, in pixels: soft over one pixel.
         let (inner, outer) = if masked {
@@ -58,17 +58,36 @@ pub fn card(raw: &RgbaImage, p: &Piece, tw: u32, th: u32, k: f64) -> RgbaImage {
         let ba = if b > 0.0 { (outer + 0.5).clamp(0.0, 1.0) as f32 } else { 0.0 };
         let a = ca + ba * (1.0 - ca);
         if a <= 0.0 {
-            continue;
+            return;
         }
         let c = if ca > 0.0 { sample(raw, p.to_src((u / tw, v / th), sw, sh)) } else { [0.0; 3] };
         let mut rgb = [0.0; 3];
         for i in 0..3 {
             rgb[i] = (c[i] * ca + border[i] * ba * (1.0 - ca)) / a;
         }
-        *px = Rgba([rgb[0] as u8, rgb[1] as u8, rgb[2] as u8, (a * 255.0).round() as u8]);
+        px.copy_from_slice(&[rgb[0] as u8, rgb[1] as u8, rgb[2] as u8, (a * 255.0).round() as u8]);
+    };
+    // This runs while a slider is dragged and the interface waits for it, so it's split over a few
+    // threads: in strips that take turns, as the outline makes some rows slower than others.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let row = ow as usize * 4;
+    let mut shares: Vec<Vec<(usize, &mut [u8])>> = (0..threads).map(|_| Vec::new()).collect();
+    for (i, strip) in out.chunks_mut(row * 8).enumerate() {
+        shares[i % threads].push((i * 8, strip));
     }
+    std::thread::scope(|s| {
+        for share in shares {
+            s.spawn(|| {
+                for (top, strip) in share {
+                    for (i, px) in strip.chunks_mut(4).enumerate() {
+                        draw(i as u32 % ow, (top + i / ow as usize) as u32, px);
+                    }
+                }
+            });
+        }
+    });
     if spread > 0.0 {
-        shadow_under(&mut out, spread);
+        shadow_under(&mut out, spread, s.shadow_color);
     }
     out
 }
@@ -105,29 +124,26 @@ fn sample(raw: &RgbaImage, (x, y): (f64, f64)) -> [f32; 3] {
 
 /// A soft dark copy of the picture's outline under it, `spread` wide and a little lower, as on the
 /// clip. Blurred small, which is quicker.
-fn shadow_under(pic: &mut RgbaImage, spread: f64) {
+fn shadow_under(pic: &mut RgbaImage, spread: f64, color: u32) {
     let (w, h) = pic.dimensions();
     let f = (spread / 6.0).max(1.0);
     let (sw, sh) = (((w as f64 / f).round() as u32).max(1), ((h as f64 / f).round() as u32).max(1));
-    let mut alpha = RgbaImage::new(w, h);
-    for (x, y, p) in pic.enumerate_pixels() {
-        alpha.put_pixel(x, y, Rgba([0, 0, 0, p.0[3]]));
-    }
+    let alpha = GrayImage::from_fn(w, h, |x, y| Luma([pic.get_pixel(x, y).0[3]]));
     let small = imageops::resize(&alpha, sw, sh, imageops::FilterType::Triangle);
     let blurred = imageops::blur(&small, ((spread / 2.5) / f).max(0.5) as f32);
     let shadow = imageops::resize(&blurred, w, h, imageops::FilterType::Triangle);
     let drop = (spread / 3.0).round() as i64;
-    let card = pic.clone();
     for (x, y, p) in pic.enumerate_pixels_mut() {
         let sy = y as i64 - drop;
-        let sa = if sy >= 0 { shadow.get_pixel(x, sy as u32).0[3] as f32 / 255.0 * 0.6 } else { 0.0 };
-        let c = card.get_pixel(x, y).0;
+        let sa = if sy >= 0 { shadow.get_pixel(x, sy as u32).0[0] as f32 / 255.0 * 0.6 } else { 0.0 };
+        let c = p.0;
         let ca = c[3] as f32 / 255.0;
         let a = ca + sa * (1.0 - ca);
         if a <= 0.0 {
             continue;
         }
-        let rgb = [0, 1, 2].map(|i| (c[i] as f32 * ca / a) as u8);
+        let shade = [(color >> 16) & 255, (color >> 8) & 255, color & 255].map(|v| v as f32);
+        let rgb = [0, 1, 2].map(|i| ((c[i] as f32 * ca + shade[i] * sa * (1.0 - ca)) / a) as u8);
         *p = Rgba([rgb[0], rgb[1], rgb[2], (a * 255.0).round() as u8]);
     }
 }

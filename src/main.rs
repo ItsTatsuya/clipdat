@@ -5,7 +5,9 @@
 extern crate gpui_kit as gpui;
 
 mod backend;
+mod channel;
 mod fmt;
+mod perf;
 mod planner;
 mod ui;
 
@@ -16,6 +18,7 @@ use gpui_kit::component::{Root, Theme, ThemeMode};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 fn main() {
+    perf::init();
     let file = std::env::args().skip(1).find(|a| !a.starts_with('-') && std::path::Path::new(a).is_file());
     // The running window may have another working directory, so never hand it a relative path.
     let file = file.map(|f| std::path::absolute(&f).map(|p| p.to_string_lossy().into_owned()).unwrap_or(f));
@@ -48,10 +51,10 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1360.), px(765.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("Clipdat".into()), appears_transparent: true, traffic_light_position: None }),
+            titlebar: Some(TitlebarOptions { title: Some(channel::NAME.into()), appears_transparent: true, traffic_light_position: None }),
             window_background: WindowBackgroundAppearance::Transparent,
             window_min_size: Some(size(px(ui::app::MIN_WINDOW.0), px(ui::app::MIN_WINDOW.1))),
-            app_id: Some("Clipdat".into()),
+            app_id: Some(channel::NAME.into()),
             ..Default::default()
         };
         let window = cx.open_window(options, |window, cx| {

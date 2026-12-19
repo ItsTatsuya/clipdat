@@ -1,13 +1,12 @@
 //! Window frame, player controls, overlays, jobs, menus.
 
 use std::{
-    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use gpui::{
     anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, point, prelude::*, relative, rgb, AnyElement,
-    Context, DispatchPhase, Div, ExternalPaths, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ScrollEvent,
+    Context, DispatchPhase, Div, ExternalPaths, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ScrollEvent,
     SharedString, Stateful, Window, WindowControlArea,
 };
 
@@ -45,8 +44,13 @@ pub mod prof {
 
 impl Render for Clipdat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = crate::perf::render();
         #[cfg(debug_assertions)]
         let prof = prof::start();
+        if !self.stale_stills.is_empty() {
+            let paths = std::mem::take(&mut self.stale_stills);
+            super::still::Still::release(paths, &mut self.stills.borrow_mut(), window, cx);
+        }
         let has = self.path.is_some();
         self.sync_loop();
         self.unhide();
@@ -62,11 +66,10 @@ impl Render for Clipdat {
         self.sync_timeline();
         self.layout_dock(window);
         self.sync_room(window, cx);
-        self.sync_audio();
+        self.sync_audio(cx);
         self.sync_layout();
         self.sync_crop();
         self.sync_need(cx);
-        self.sync_waves(cx);
         self.sync_keyframes(cx);
         self.sync_extra_input(window, cx);
         self.fit_window(window, cx);
@@ -123,6 +126,7 @@ impl Render for Clipdat {
             .when(has && self.is_slow(), |d| d.child(self.loading()))
             .when(e > 0.001, |d| d.child(self.frame()))
             .when_some(self.flash.filter(|_| has), |d, (name, at)| d.child(self.flash_icon(name, at)))
+            .when(has && self.unplayable, |d| d.child(self.broken(cx)))
             .when(home > 0.001, |d| d.child(self.home(window, cx)))
             .child(self.titlebar(window, cx))
             .when(has && e > 0.001, |d| d.child(self.shape_switch(cx)))
@@ -143,15 +147,21 @@ impl Render for Clipdat {
             .child(self.job_cards(cx))
             .when(has && self.sheet_e > 0.001, |d| d.child(self.options(window, cx)))
             .when(has && self.details.open && !self.settings_open, |d| d.child(self.details_panel(cx)))
-            .when_some(self.osd.clone(), |d, (t, at)| d.child(self.osd_label(t, at)))
-            .child(self.toast_list())
             .when(self.settings_e > 0.001, |d| d.child(self.settings_modal(cx)))
             .when(has && self.editor.is_some(), |d| d.child(self.layout_editor(window, cx)))
+            // Above the settings and the editor: they have things to say about those too.
+            .when_some(self.osd.clone(), |d, (t, at)| d.child(self.osd_label(t, at)))
+            .child(self.toast_list())
             .when(!window.is_fullscreen(), |d| d.child(self.captions(window)))
             .children(menus);
-        if self.glides.borrow_mut().end_frame() {
-            window.request_animation_frame();
+        let next = self.glides.borrow_mut().end_frame();
+        match next {
+            super::anim::Next::Now => window.request_animation_frame(),
+            super::anim::Next::Soon => self.frame_soon(cx),
+            super::anim::Next::Idle => self.frame_timer = None,
         }
+        // Measured places that change in this frame are seen by the next one anyway.
+        self.frame_pending.set(next != super::anim::Next::Idle);
         self.arm_tick(cx);
         #[cfg(debug_assertions)]
         prof.built('w');
@@ -245,6 +255,38 @@ impl Clipdat {
             )
     }
 
+    /// In the place of a video that can't be played: what's wrong, and the ways on.
+    fn broken(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let path = self.path.clone().unwrap_or_default();
+        div().absolute().inset_0().flex().items_center().justify_center().child(
+            div()
+                .id("broken")
+                .occlude()
+                .relative()
+                .w(px(510.))
+                .p(px(26.))
+                .children(panel_face(22.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .text_center()
+                .gap(px(8.))
+                .child(div().child(icon("warn", 38., text2())))
+                .child(div().mt(px(4.)).w_full().text_size(tx(20.)).line_height(tx(27.)).child("This video can't be played"))
+                .child(div().w_full().text_color(text2()).child(short_name(&fmt::basename(&path), 44)))
+                .child(div().w_full().text_size(tx(14.)).text_color(text2()).child("It may still be recording, or the file is damaged."))
+                .child(
+                    div()
+                        .mt(px(12.))
+                        .flex()
+                        .gap(px(8.))
+                        .child(self.button("broken-home", Some("home"), "Back to recordings", true, cx, |this, w, cx| this.close_file(w, cx)))
+                        .child(self.button("broken-again", None, "Try again", false, cx, move |this, w, cx| this.open_file(path.clone(), w, cx)))
+                        .child(self.button("broken-open", Some("folder"), "Open a file", false, cx, |this, w, cx| this.open_dialog(w, cx))),
+                ),
+        )
+    }
+
     /// Three dots that take turns, while a slow file opens.
     fn loading(&self) -> impl IntoElement {
         self.glides.borrow_mut().keep_going();
@@ -328,8 +370,19 @@ impl Clipdat {
         let fs = window.is_fullscreen();
         // How much of this belongs to the player, next to the start screen.
         let player = 1. - self.home_e;
-        let choose = self.home_e.max(self.clip_e);
-        let wide = un(window.viewport_size().width) >= 860.;
+        let width = un(window.viewport_size().width);
+        let wide = width >= 860.;
+        // "Open file" keeps its word when there's room for it next to the title.
+        let open_word = width >= 1150.;
+        let update = self.update_label();
+        // The title is centred, so it may be as wide as the window less twice the wider side.
+        let right = if fs { 8. } else { CAPTION_W * 3. }
+            + 48.
+            + if open_word { 125. } else { 48. }
+            + if self.path.is_some() { 48. } else { 0. }
+            + if update.is_some() { if width >= 1150. { 220. } else { 48. } } else { 0. };
+        let left = 18. + 46. + if wide { 150. } else { 48. };
+        let title_w = (width - 2. * f32::max(left, right) - 16.).max(60.);
         div()
             .absolute()
             .top_0()
@@ -360,7 +413,7 @@ impl Clipdat {
             .child(div().id("drag").absolute().top_0().bottom_0().left_0().right(px(if fs { 0. } else { CAPTION_W * 3. })).window_control_area(WindowControlArea::Drag).occlude())
             .child(
                 div().absolute().left_0().right_0().flex().justify_center().opacity(player).child(
-                    div().max_w(relative(if wide { 0.42 } else { 0.3 })).overflow_hidden().whitespace_nowrap().text_ellipsis().when(player > 0., |d| {
+                    div().max_w(px(title_w)).overflow_hidden().whitespace_nowrap().text_ellipsis().when(player > 0., |d| {
                         let l = &self.label;
                         d.child(if l.when.is_empty() { l.title.clone() } else { format!("{} · {}", l.title, l.when) })
                     }),
@@ -376,17 +429,24 @@ impl Clipdat {
                 )
             })
             .child(div().flex_1())
-            .when_some(self.update_label(), |d, (label, hint)| {
+            .when_some(update, |d, (label, hint)| {
                 // In a narrow window only the icon, next to the title.
                 let label = if un(window.viewport_size().width) >= 1150. { label } else { String::new() };
                 d.child(self.button("update", Some("update"), label, false, cx, |this, _, cx| this.next_update_step(cx)).font_features(tnum()).occlude().map(tip(hint, &[])))
             })
-            .when(choose > 0.001, |d| {
+            // Always there: another video can be opened from the player too.
+            .child(
+                self.button("choose", Some("folder"), if open_word { "Open file" } else { "" }, false, cx, |this, w, cx| this.open_dialog(w, cx))
+                    .occlude()
+                    .map(tip("Or drop a video anywhere in this window", &["Ctrl", "O"])),
+            )
+            .when(self.path.is_some() && player > 0.001, |d| {
+                let open = self.details.open;
                 d.child(
-                    self.button("choose", Some("folder"), if wide { "Open file" } else { "" }, false, cx, |this, w, cx| this.open_dialog(w, cx))
-                        .opacity(choose)
+                    self.button("details", Some("info"), "", open, cx, |this, _, cx| this.toggle_details(cx))
+                        .opacity(player)
                         .occlude()
-                        .map(tip("Or drop a video anywhere in this window", &["Ctrl", "O"])),
+                        .map(tip(if open { "Hide the details" } else { "Details of this video" }, &["I"])),
                 )
             })
             .child(self.button("gear", Some("gear"), "", false, cx, |this, _, cx| this.open_settings(this.settings_tab, cx)).occlude().map(tip("Settings", &["Ctrl", ","])))
@@ -488,7 +548,7 @@ impl Clipdat {
                                     .child(self.play_button("pp", cx))
                                     .child(self.ib("ff", "ff", 19., 38., cx, |this, _, _| this.seek(this.time + this.settings.skip, true)).map(tip(format!("Forward {} seconds", self.settings.skip), &["→"])))
                                     .when(listed, |d| {
-                                        let next = self.queued(1).map(|p| format!("Next: {}", fmt::stem(p)));
+                                        let next = self.queued(1).map(|p| format!("Next: {}", fmt::stem(&p)));
                                         d.child(
                                             self.ib("next", "next", 19., 38., cx, |this, w, cx| this.play_queued(1, w, cx))
                                                 .when(next.is_none(), |d| d.opacity(0.4))
@@ -655,6 +715,14 @@ impl Clipdat {
             }))
     }
 
+    /// A thumbnail at its stored size, given back when its file closes (GPUI's own loader would
+    /// keep every one for good).
+    fn thumb(&self, path: &str) -> ImageSource {
+        let source: super::still::Source = (std::path::Path::new(path).into(), u32::MAX);
+        self.stills.borrow_mut().insert(source.clone());
+        ImageSource::Custom(std::sync::Arc::new(move |window, cx| super::still::Still::at(&source, window, cx).map(Ok)))
+    }
+
     /// Thumbnail + time above a seek surface. `x` is relative to the surface.
     pub fn preview(&self, x: f32, width: f32, t: f64, bottom: f32) -> Div {
         // Shaped like the video: 208 wide for a landscape one, up to 168 tall for a portrait one.
@@ -665,7 +733,7 @@ impl Clipdat {
         let h = (MAX_W / aspect).min(MAX_H);
         // Room for the time under it, even for a sliver of a video.
         let w = (h * aspect).clamp(72., MAX_W);
-        let th = fmt::nearest(&self.thumbs, t).map(|t| PathBuf::from(&t.path));
+        let th = self.thumb_at(t).map(|t| self.thumb(&t.path));
         let left = (x - w / 2.).clamp(-8., (width - w + 8.).max(-8.));
         div()
             .absolute()
@@ -792,9 +860,12 @@ impl Clipdat {
     }
 
     fn job_cards(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Beside the options or the details, if those are open.
+        let panel = self.sheet_e * (super::sheet::OPTIONS_W + 10.);
+        let panel = panel.max(self.glide("details-beside", 0., (self.details.open && self.path.is_some()) as u8 as f32, 160) * 436.);
         div()
             .absolute()
-            .right(px(GAP + 14.))
+            .right(px(GAP + 14. + panel))
             // Above the player's controls, or the dock.
             .bottom(px(lerp(lerp(134., self.dock_h + GAP + 28., self.clip_e), GAP, self.home_e)))
             .flex()
@@ -804,15 +875,26 @@ impl Clipdat {
                 let id = j.id;
                 let e = &j.ev;
                 let running = e.state == "running";
+                // Nobody knows how long these take. A number would stand still at 0%.
+                let busy = running && matches!(e.phase.as_str(), "starting" | "analyzing" | "comparing" | "merging");
                 let (line, color): (String, gpui::Hsla) = match e.state.as_str() {
+                    "running" if e.phase == "waiting" => ("Waiting for the other exports".into(), text2()),
+                    "running" if busy => (
+                        match e.phase.as_str() {
+                            "comparing" => "Finding the sharpest resolution…",
+                            "merging" => "Joining the parts…",
+                            "starting" => "Starting…",
+                            _ => "Checking the footage…",
+                        }
+                        .into(),
+                        text2(),
+                    ),
                     "running" => {
                         let what = match e.phase.as_str() {
-                            "starting" | "analyzing" => "Checking the footage".to_string(),
                             "re-encoding" => "Making it fit".to_string(),
                             "refining" => "Room to spare, improving quality".to_string(),
-                            "merging" => "Joining the parts".to_string(),
                             _ if j.label == "lossless" => "Copying".to_string(),
-                            _ if j.label == "audio" => "Extracting audio".to_string(),
+                            _ if j.label == "audio" => "Saving the sound".to_string(),
                             _ if e.height > 0 => format!("Exporting {}p{}", e.height, e.out_fps),
                             _ => "Exporting".to_string(),
                         };
@@ -832,9 +914,10 @@ impl Clipdat {
                     "cancelled" => ("Cancelled".into(), text2()),
                     _ => (e.message.clone(), red()),
                 };
-                let bar_color = if e.state == "error" { red() } else { white() };
                 let prog = if e.state == "done" { 1.0 } else { e.progress as f32 };
-                let prog = self.glide(("job-progress", id as usize), prog, prog, 350);
+                // Glides over a jump. Most reports move it by a pixel or less, and each glide draws
+                // the whole interface again for as long as it takes, all through the export.
+                let prog = if (prog - j.was).abs() > 0.01 { self.glide_light(("job-progress", id as usize), j.was, prog, 350) } else { prog };
                 let here = self.glide(("job-in", id as usize), 0., 1., 260);
                 let gone = j.gone.map_or(0., |t| share(t.elapsed(), FADE));
                 if gone > 0. {
@@ -868,7 +951,7 @@ impl Clipdat {
                                     .justify_center()
                                     .flex_none()
                                     .map(|d| match &j.thumb {
-                                        Some(t) => d.child(img(PathBuf::from(t)).size_full().rounded(px(10.)).object_fit(ObjectFit::Cover)),
+                                        Some(t) => d.child(img(self.thumb(t)).size_full().rounded(px(10.)).object_fit(ObjectFit::Cover)),
                                         None => d.child(icon("film", 18., text3())),
                                     }),
                             )
@@ -878,21 +961,36 @@ impl Clipdat {
                                     .min_w(px(0.))
                                     .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(
                                         // The file it really became (a taken name gets " (2)"), once there is one.
-                                        j.ev.outputs.first().map(|o| fmt::basename(o)).unwrap_or_else(|| j.name.clone()),
+                                        short_name(&j.ev.outputs.first().map(|o| fmt::basename(o)).unwrap_or_else(|| j.name.clone()), 25),
                                     ))
                                     .child(div().mt(px(1.)).text_size(tx(13.)).text_color(color).font_features(tnum()).child(line))
-                                    .child(div().mt(px(8.)).child(bar(4., prog, bar_color))),
+                                    .when(busy, |d| {
+                                        self.glides.borrow_mut().keep_light();
+                                        d.child(div().mt(px(8.)).child(busy_bar(4., self.opened_at.elapsed().as_secs_f32())))
+                                    })
+                                    .when(!busy && matches!(e.state.as_str(), "running" | "done"), |d| d.child(div().mt(px(8.)).child(bar(4., prog, white())))),
                             )
                             .child(if running {
-                                self.ib(("cancel", id as usize), "stop", 16., 34., cx, move |this, _, _| this.cancel_job(id))
+                                self.ib(("cancel", id as usize), "stop", 16., 34., cx, move |this, _, _| this.cancel_job(id)).map(tip("Stop this export", &[]))
                             } else {
                                 self.ib(("dismiss", id as usize), "x", 17., 34., cx, move |this, _, _| {
                                     if let Some(j) = this.jobs.iter_mut().find(|j| j.id == id) {
                                         j.gone.get_or_insert_with(Instant::now);
                                     }
                                 })
+                                .map(tip("Dismiss", &[]))
                             }),
                     )
+                    .when(!e.detail.is_empty(), |d| {
+                        d.child(
+                            div().relative().mt(px(12.)).flex().child(
+                                self.button(("why", id as usize), Some("copy"), "Copy details", false, cx, move |this, _, cx| this.copy_error(id, cx))
+                                    .flex_1()
+                                    .justify_center()
+                                    .map(tip("What FFmpeg said, to look up or pass on", &[])),
+                            ),
+                        )
+                    })
                     .when(e.state == "done", |d| {
                         let out = e.outputs.first().cloned().unwrap_or_default();
                         d.child(
@@ -951,8 +1049,8 @@ impl Clipdat {
         // Comes out of its button.
         let slide = px(7. * (1. - e));
         let audio = m.id == AUDIO_MENU;
-        // Both buttons sit near the bottom of the window, so their menus open upwards.
-        let up = audio || m.id == QUEUE_MENU;
+        // These buttons sit near the bottom of the window, so their menus open upwards.
+        let up = audio || matches!(m.id, QUEUE_MENU | "speed" | super::dock::KEEP_MENU);
         let mut rows: Vec<AnyElement> = Vec::new();
         if audio {
             let n = self.audio_track_count();

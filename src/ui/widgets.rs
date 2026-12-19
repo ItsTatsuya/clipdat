@@ -158,6 +158,19 @@ impl Clipdat {
         self.glides.borrow_mut().get(key.into(), first, to, ms)
     }
 
+    /// `glide`, for a small fade that needs no more than about 60 frames a second.
+    pub fn glide_light(&self, key: impl Into<ElementId>, first: f32, to: f32, ms: u64) -> f32 {
+        self.glides.borrow_mut().get_light(key.into(), first, to, ms)
+    }
+
+    /// The next frame, in about a 60th of a second.
+    pub fn frame_soon(&mut self, cx: &mut Context<Self>) {
+        self.frame_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(12)).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+    }
+
     /// 0 to 1: how far the mouse is over an element with `hoverable`.
     pub fn hover(&self, id: &ElementId) -> f32 {
         self.glides.borrow_mut().hover(id)
@@ -187,6 +200,14 @@ impl Clipdat {
             self.glides.borrow_mut().keep_going();
         }
         let me = self.me.clone();
+        // Shows that there's more, and how much. It's in what scrolls, so it goes down along with it.
+        let (view, more) = (f32::from(s.handle.bounds().size.height), f32::from(s.handle.max_offset().y));
+        let thumb = (view > 0. && more > 1.).then(|| {
+            let at = (-f32::from(s.handle.offset().y)).clamp(0., more);
+            let long = (view * view / (view + more)).clamp(28., view);
+            let top = at + (at / more) * (view - long);
+            div().absolute().top(gpui::px(top + 3.)).right(gpui::px(3.)).w(gpui::px(4.)).h(gpui::px(long - 6.)).rounded(gpui::px(2.)).bg(rgba_white(0x3c))
+        });
         el.overflow_y_scroll().track_scroll(&s.handle).child(inner.on_scroll(move |ev: &ScrollEvent, window, cx| {
             // Touchpads send small steps that are smooth already.
             if !matches!(ev.delta, ScrollDelta::Lines(l) if l.y.abs() >= 1.) {
@@ -205,6 +226,7 @@ impl Clipdat {
                 cx.notify();
             });
         }))
+        .children(thumb)
     }
 
     /// Unfolds `body` as `e` goes from 0 to 1.
@@ -224,16 +246,21 @@ impl Clipdat {
         let id = id.into();
         let probes = self.probes.clone();
         let me = self.me.clone();
+        let (pending, queued) = (self.frame_pending.clone(), self.probe_queued.clone());
         canvas(
             move |bounds, _window, cx| {
                 let mut p = probes.borrow_mut();
                 if p.get(&id) != Some(&bounds) {
                     p.insert(id.clone(), bounds);
-                    // Layout-dependent content (timeline tiles, menus) needs one more frame.
-                    let me = me.clone();
-                    cx.defer(move |cx| {
-                        let _ = me.update(cx, |_, cx| cx.notify());
-                    });
+                    // Layout-dependent content (timeline tiles, menus) needs one more frame: one
+                    // for all that moved, and none if one is coming anyway (an animation runs).
+                    if !pending.get() && !queued.replace(true) {
+                        let (me, queued) = (me.clone(), queued.clone());
+                        cx.defer(move |cx| {
+                            queued.set(false);
+                            let _ = me.update(cx, |_, cx| cx.notify());
+                        });
+                    }
                 }
             },
             |_, _, _, _| {},
@@ -566,6 +593,28 @@ pub fn bar(h: f32, frac: f32, color: Hsla) -> Div {
     )
 }
 
+/// A bar for something that takes a while nobody knows: a piece of it runs along. `t` is in seconds.
+pub fn busy_bar(h: f32, t: f32) -> Div {
+    const LONG: f32 = 0.3;
+    let at = (t / 1.4).fract() * (1. + LONG) - LONG;
+    let (from, to) = (at.max(0.), (at + LONG).min(1.));
+    let r = px(h / 2.);
+    div().relative().w_full().h(px(h)).rounded(r).bg(rail()).child(div().absolute().top_0().bottom_0().left(relative(from)).w(relative(to - from)).rounded(r).bg(white().opacity(0.75)))
+}
+
+/// A file name that fits in `max` letters. What tells clips apart is at the end ("_clip03.mp4"), so
+/// it's shortened in the middle.
+pub fn short_name(name: &str, max: usize) -> String {
+    let n = name.chars().count();
+    if n <= max {
+        return name.into();
+    }
+    let end = max * 3 / 5;
+    let start: String = name.chars().take(max - end - 1).collect();
+    let end: String = name.chars().skip(n - end).collect();
+    format!("{}…{}", start.trim_end(), end.trim_start())
+}
+
 /// A text box, as tall as the dropdowns.
 pub fn text_box(state: &gpui::Entity<gpui_kit::component::input::InputState>) -> gpui_kit::component::input::Input {
     // Not `.h()`: the component has its own, for boxes with several lines.
@@ -599,4 +648,17 @@ pub fn check_box(on: f32, size: f32) -> Div {
 
 pub fn rgba_white(alpha: u8) -> Hsla {
     gpui::rgba(0xffffff00 | alpha as u32).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_name;
+
+    #[test]
+    fn long_names_keep_their_end() {
+        assert_eq!(short_name("clip.mp4", 20), "clip.mp4");
+        let s = short_name("Overwatch 2 2026.12.18 - 21.04.33.07.DVR_clip03.mp4", 30);
+        assert_eq!(s, "Overwatch 2…33.07.DVR_clip03.mp4".replace("33.07.DVR_clip03.mp4", &s[s.len() - 18..]));
+        assert!(s.ends_with("_clip03.mp4") && s.chars().count() <= 30, "{s}");
+    }
 }

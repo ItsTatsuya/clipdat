@@ -18,7 +18,7 @@ use crate::{
     fmt,
 };
 
-const SHAPES: [(&str, &str); 3] = [("src", "Like the video"), ("11", "1:1"), ("916", "9:16")];
+const SHAPES: [(&str, &str); 3] = [("src", "Original"), ("11", "1:1"), ("916", "9:16")];
 /// Width of the dropdowns and text boxes.
 const CONTROL_W: f32 = 230.;
 
@@ -207,7 +207,7 @@ impl Clipdat {
                     ),
                     row(
                     "Reset all settings",
-                    "Your folders and presets stay",
+                    "Your folders, presets and layouts stay",
                     self.button("reset", None, if self.reset_armed { "Click again to reset" } else { "Reset…" }, false, cx, |this, w, cx| {
                         if std::mem::replace(&mut this.reset_armed, true) {
                             this.reset_armed = false;
@@ -285,7 +285,7 @@ impl Clipdat {
 
     fn tab_clips(&self, cx: &mut Context<Self>) -> Div {
         let s = &self.settings;
-        let secs = |v: f64| if v >= 60.0 { format!("{} min", v / 60.0) } else { format!("{v} seconds") };
+        let secs = |v: f64| if v >= 60.0 { format!("{} minute{}", v / 60.0, if v > 60.0 { "s" } else { "" }) } else { format!("{v} seconds") };
         let mut limits = SIZES.to_vec();
         if !limits.contains(&s.custom_limit) {
             limits.push(s.custom_limit);
@@ -296,7 +296,7 @@ impl Clipdat {
         limits.sort_by(f64::total_cmp);
         let mut targets: Vec<((Mode, f64), Opt)> = limits.into_iter().map(|m| ((Mode::Size, m), Opt::new(format!("{m} MB")))).collect();
         targets.push(((Mode::Quality, 0.0), Opt::new("Best quality").desc("As big as it needs to be")));
-        targets.push(((Mode::Lossless, 0.0), Opt::new("Original").desc("Not compressed at all")));
+        targets.push(((Mode::Lossless, 0.0), Opt::new("Original quality").desc("A straight copy, done in seconds")));
         targets.push(((Mode::Audio, 0.0), Opt::new("Audio only").desc("Just the sound, as MP3, M4A, WAV or FLAC")));
         let target = (s.default_mode, if s.default_mode == Mode::Size { s.default_limit } else { 0.0 });
         div()
@@ -318,7 +318,7 @@ impl Clipdat {
                             }
                         })),
                     ),
-                    row("Your own size, in MB", "Adds it to the list above", wide(text_box(&self.limit_input))),
+                    row("Custom size limit (MB)", "From 1 to 4000. Adds it to the list above", wide(text_box(&self.limit_input))),
                     row(
                         "Shape",
                         "",
@@ -462,7 +462,8 @@ impl Clipdat {
             ("Play or pause", &["Space"]),
             ("Skip back or ahead", &["←", "→"]),
             ("Skip 1 second", &["Shift", "← →"]),
-            ("Frame by frame", &[",", "."]),
+            ("Frame by frame (also , and .)", &["Z", "X"]),
+            ("Slower, faster, normal speed", &["[", "]", "\\"]),
             ("Start or end", &["Home", "End"]),
             ("Volume", &["↑", "↓"]),
             ("Mute", &["M"]),
@@ -473,19 +474,28 @@ impl Clipdat {
         ];
         let clipping: &Keys = &[
             ("Clip mode on or off", &["C"]),
-            ("Set start, set end", &["I", "O"]),
-            ("Go to the part's start, end", &["Shift", "I", "O"]),
-            ("Play the part over and over", &["L"]),
+            ("Set start, set end", &["A", "D"]),
+            ("Go to the part's start, end", &["Shift", "A", "D"]),
+            ("Play the part over and over", &["R"]),
             ("Add a part", &["N"]),
             ("Remove the part", &["Del"]),
+            ("Undo, redo", &["Ctrl", "Z", "Y"]),
             ("Zoom the timeline", &["+", "-"]),
             ("Show the whole recording", &["0"]),
-            ("Move along the zoomed timeline", &["Shift", "Scroll"]),
+            ("Move the timeline", &["Shift", "Scroll"]),
             ("Options", &["E"]),
             ("Export", &["Ctrl", "E"]),
-            ("Details of the video", &["Ctrl", "I"]),
         ];
-        let app: &Keys = &[("Open a file", &["Ctrl", "O"]), ("Settings", &["Ctrl", ","]), ("Undo a drag, close, go back", &["Esc"])];
+        let editor: &Keys = &[
+            ("Undo, redo", &["Ctrl", "Z", "Y"]),
+            ("Grid", &["G"]),
+            ("Remove the picked piece", &["Del"]),
+            ("Finish tracing an outline", &["Enter"]),
+            ("Move straight, keep the shape", &["Shift"]),
+            ("Size around the middle", &["Alt"]),
+            ("Place without snapping", &["Ctrl"]),
+        ];
+        let app: &Keys = &[("Open a file", &["Ctrl", "O"]), ("Settings", &["Ctrl", ","]), ("Cancel a drag, close, go back", &["Esc"])];
         let list = |title: &'static str, keys: &Keys| {
             group(
                 title,
@@ -504,7 +514,7 @@ impl Clipdat {
         };
         div()
             .child(div().flex().gap(px(16.)).child(list("Playing", playing).flex_1().min_w(px(0.))).child(list("Clipping", clipping).flex_1().min_w(px(0.))))
-            .child(list("Everywhere", app))
+            .child(div().flex().gap(px(16.)).child(list("Layout editor", editor).flex_1().min_w(px(0.))).child(list("Everywhere", app).flex_1().min_w(px(0.))))
     }
 
     fn tab_about(&self, cx: &mut Context<Self>) -> Div {
@@ -538,8 +548,8 @@ impl Clipdat {
                     .child(logo(60.))
                     .child(
                         div()
-                            .child(div().text_size(tx(22.)).line_height(tx(28.)).child("Clipdat"))
-                            .child(div().text_color(text2()).child(concat!("Version ", env!("CARGO_PKG_VERSION")))),
+                            .child(div().text_size(tx(22.)).line_height(tx(28.)).child(crate::channel::NAME))
+                            .child(div().text_color(text2()).child(format!("Version {}", crate::channel::VERSION))),
                     )
                     .child(div().flex_1())
                     .child(self.button("releases", None, "All versions", false, cx, |_, _, cx| cx.open_url(update::RELEASES)).map(tip("Opens GitHub in your browser", &[]))),

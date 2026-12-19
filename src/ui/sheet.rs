@@ -14,7 +14,7 @@ use crate::{
     },
 };
 
-const OPTIONS_W: f32 = 400.0;
+pub const OPTIONS_W: f32 = 400.0;
 
 impl Clipdat {
     fn has_encoder(&self, c: Codec) -> bool {
@@ -70,7 +70,17 @@ impl Clipdat {
                     .gap(px(16.))
                     .when(!lossless && !audio_only, |d| d.child(self.format_section(cx)))
                     .when(audio_only, |d| d.child(self.audio_format_section(cx)))
-                    .when(lossless, |d| d.child(note("check", text2(), "The recording as it is: same quality, done in seconds. The format can't be changed")))
+                    .when(lossless, |d| {
+                        let a = &self.settings.adv;
+                        let picked = a.picked_tracks(self.audio_track_count());
+                        // As `export::audio_args` decides it.
+                        let sound = a.mixes(&picked) || (a.loudnorm && !picked.is_empty()) || picked.iter().any(|t| a.volume(*t) != 0.0);
+                        d.child(note("check", text2(), if sound {
+                            "The picture stays as it is, and it's done in seconds. Only the sound is made anew, for the changes to it. The format can't be changed"
+                        } else {
+                            "The recording as it is: same quality, done in seconds. The format can't be changed"
+                        }))
+                    })
                     .when(self.mode == Mode::Size, |d| d.child(self.size_overrides(cx)))
                     .when(self.mode == Mode::Quality, |d| d.child(self.quality_overrides(cx)))
                     .when(self.segs.len() > 1, |d| {
@@ -97,7 +107,7 @@ impl Clipdat {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(12.))
-                                .child("Other size limit, in MB")
+                                .child("Custom size limit (MB)")
                                 .child(div().w(px(90.)).child(text_box(&self.limit_input))),
                         )
                     })
@@ -197,10 +207,12 @@ impl Clipdat {
         let adv = &self.settings.adv;
         let picked = adv.picked_tracks(self.audio_track_count());
         div()
-            .child(div().mb(px(4.)).child("Volume"))
+            .child(div().mb(px(4.)).child("Volume in the clip"))
             .children((0..n).map(|i| {
                 let db = adv.volume(i);
+                // A track that isn't in the clip: its volume changes nothing.
                 div()
+                    .when(!picked.contains(&i), |d| d.opacity(0.45))
                     .h(px(32.))
                     .flex()
                     .items_center()
@@ -225,7 +237,7 @@ impl Clipdat {
                 d.child(div().mt(px(8.)).text_size(tx(13.)).text_color(text3()).child("Mixed into one track"))
             })
             .when(picked.len() > 1 && self.mode != Mode::Audio, |d| {
-                d.child(div().mt(px(10.)).child(self.seg(
+                d.child(div().mt(px(12.)).child(section_title("Audio tracks")).child(self.seg(
                     "mix",
                     adv.mix,
                     vec![(true, "Mix together".into(), false), (false, "Keep separate".into(), false)],
@@ -275,7 +287,7 @@ impl Clipdat {
 
         // Saved presets.
         let builtin: Vec<(&str, &str, Adv)> = vec![
-            ("Best quality", "Tuned on real game recordings", Adv::default()),
+            ("Default", "Tuned on real game recordings", Adv::default()),
             ("Fast", "P3, no multipass, quickest exports", Adv { preset: "p3".into(), tune: "hq_std".into(), multipass: "disabled".into(), lookahead: 8, ..Adv::default() }),
         ];
         let mut preset_items: Vec<(String, Opt)> = builtin.iter().map(|(n, d, _)| (format!("b:{n}"), Opt::new(*n).desc(*d).group("Built-in"))).collect();
@@ -304,8 +316,8 @@ impl Clipdat {
         let rc_items = vec![
             ("vbr".to_string(), Opt::new("VBR").desc("Target bitrate with capped peaks. Best for size limits")),
             ("cbr".to_string(), Opt::new("CBR").desc("Flat bitrate. Predictable, less efficient")),
-            ("cq".to_string(), Opt::new("Constant quality").desc("Size varies").disabled_if(size_mode, "Not available in Fit to size")),
-            ("qp".to_string(), Opt::new("Constant QP").desc("Fixed quantizer per frame type").disabled_if(size_mode, "Not available in Fit to size")),
+            ("cq".to_string(), Opt::new("Constant quality").desc("Size varies").disabled_if(size_mode, "Not with a size limit")),
+            ("qp".to_string(), Opt::new("Constant QP").desc("Fixed quantizer per frame type").disabled_if(size_mode, "Not with a size limit")),
         ];
         let profile_items: Vec<(String, Opt)> = match self.codec {
             Codec::H264 => s(&[("high", "High", Some("Recommended")), ("main", "Main", None), ("baseline", "Baseline", Some("Old devices"))]),
@@ -396,7 +408,13 @@ impl Clipdat {
                 .child(sub_header("Picture"))
                 .child(grid(vec![
                     self.dd_field("Scaling", "a-scale", s(&[("lanczos", "Lanczos", Some("Sharpest")), ("bicubic", "Bicubic", None), ("bilinear", "Bilinear", None), ("nearest", "Nearest", Some("Pixel art"))]), a.scale.clone(), cx, |t, v| t.settings.adv.scale = v),
-                    self.dd_field("Crop", "a-crop", s(&[("src", "Source", None), ("916", "9:16 vertical", Some("Centered, for phones")), ("11", "1:1 square", None), ("43", "4:3", None), ("219", "21:9", Some("Ultrawide"))]), a.crop.clone(), cx, |t, v| t.settings.adv.crop = v),
+                    self.dd_field("Shape", "a-crop", {
+                        let mut v = s(&[("src", "Original", None), ("916", "9:16 upright", Some("The middle, for phones")), ("11", "1:1 square", None), ("43", "4:3", None), ("219", "21:9", Some("Ultrawide"))]);
+                        if let Some(l) = &a.layout {
+                            v.insert(0, ("hud".into(), Opt::new(l.name.clone()).desc("HUD layout")));
+                        }
+                        v
+                    }, if a.layout.is_some() { "hud".into() } else { a.crop.clone() }, cx, |t, v| if v != "hud" { t.pick_shape(&v) }),
                     self.dd_field("HDR", "a-hdr", vec![
                         ("keep".to_string(), Opt::new("Keep source").desc(if src_hdr { "Source is HDR" } else { "Source is SDR" })),
                         ("tonemap".to_string(), Opt::new("Tone map to SDR").desc("Hable, for HDR captures").disabled_if(!src_hdr, "Source is already SDR")),
@@ -410,15 +428,22 @@ impl Clipdat {
 
         body = body.child(sub_header("Audio"));
         if tracks.is_empty() {
-            body = body.child(note("info", text3(), "This video has no audio"));
+            body = body.child(note("info", text3(), "This video has no sound"));
         } else {
+            let mixes = a.mixes(&a.picked_tracks(tracks.len()));
+            let lossless = self.mode == Mode::Lossless;
+            // Copied as it is, there's nothing to choose about it.
+            let copied = a.acodec == "copy" && !audio_only && !lossless && !mixes;
+            let silent = a.acodec == "none" && !audio_only;
             body = body
-                .child(grid({
+                .when(lossless, |d| d.child(note("info", text3(), "Kept as recorded, unless you mix the tracks, change a volume or even out the loudness")))
+                .when(copied, |d| d.child(note("info", text3(), "Copied as recorded: volume and loudness don't change it")).child(div().h(px(10.))))
+                .when(!lossless, |d| d.child(grid({
                     let mut v = vec![
                         self.dd_field("Codec", "a-ac", vec![
                             ("aac".to_string(), Opt::new("AAC").desc("Plays everywhere")),
                             ("libopus".to_string(), Opt::new("Opus").desc("Better at low bitrates")),
-                            ("copy".to_string(), Opt::new("Copy source").disabled_if(a.mixes(&a.picked_tracks(tracks.len())), "Mixing needs re-encoding")),
+                            ("copy".to_string(), Opt::new("Copy source").disabled_if(mixes, "Not while the tracks are mixed")),
                             ("none".to_string(), Opt::new("No audio")),
                         ], a.acodec.clone(), cx, |t, v| t.settings.adv.acodec = v),
                         self.dd_field("Bitrate", "a-ab", [96u32, 128, 160, 192, 256, 320].iter().map(|b| (*b, if *b == 128 { Opt::new(format!("{b} kbps")).desc("Recommended") } else { Opt::new(format!("{b} kbps")) })).collect(), a.abitrate, cx, |t, v| t.settings.adv.abitrate = v),
@@ -431,18 +456,22 @@ impl Clipdat {
                         if matches!(a.audio_format.as_str(), "wav" | "flac") {
                             v.remove(0);
                         }
+                    } else if copied || silent {
+                        v.truncate(1);
                     }
                     v
-                }))
+                })))
                 .child(div().h(px(6.)))
-                .child(self.toggle_row("a-loud", "Normalize loudness", Some("EBU R128, −14 LUFS, so clips aren't too loud"), a.loudnorm, cx, |t, v| t.settings.adv.loudnorm = v));
+                .when(!copied && !silent, |d| {
+                    d.child(self.toggle_row("a-loud", "Even out the loudness", Some("To −14 LUFS (EBU R128), so clips are about equally loud"), a.loudnorm, cx, |t, v| t.settings.adv.loudnorm = v))
+                });
         }
 
         body = body
             .child(sub_header("Output"))
             .when(!audio_only, |d| d.child(self.toggle_row("a-fast", "Fast start", Some("Starts playing before the file has fully loaded"), a.faststart, cx, |t, v| t.settings.adv.faststart = v)))
             .child(self.toggle_row("a-meta", "Keep metadata", Some("Title, recording date, encoder tags"), a.keep_meta, cx, |t, v| t.settings.adv.keep_meta = v))
-            .when(!audio_only, |d| d.child(self.toggle_row("a-hw", "Hardware decoding", Some("Decodes on NVDEC and keeps frames on the GPU"), a.hwdec, cx, |t, v| t.settings.adv.hwdec = v)));
+            .when(!audio_only && self.mode != Mode::Lossless, |d| d.child(self.toggle_row("a-hw", "Decode on the graphics card", Some("Faster. Only changes the export, not playback"), a.hwdec, cx, |t, v| t.settings.adv.hwdec = v)));
 
         if self.settings.show_command {
             let cmd = export::preview(&self.build_request(cx));

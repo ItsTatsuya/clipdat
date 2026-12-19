@@ -14,9 +14,14 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::channel::{NIGHTLY, SETUP, VERSION};
+
 pub const RELEASES: &str = "https://github.com/ItsTatsuya/clipdat/releases";
+/// GitHub's newest release that isn't marked as a pre-release. Every stable version out there asks
+/// this, so a nightly must always be marked as one (`scripts/release.ps1` sees to that).
 const LATEST: &str = "https://api.github.com/repos/ItsTatsuya/clipdat/releases/latest";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// All of them, for the nightly.
+const ALL: &str = "https://api.github.com/repos/ItsTatsuya/clipdat/releases?per_page=100";
 /// Far more than an installer takes. Keeps a wrong answer from filling the disk.
 const MAX_SIZE: u64 = 1 << 30;
 
@@ -31,6 +36,10 @@ pub struct Update {
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     assets: Vec<Asset>,
 }
 
@@ -61,15 +70,33 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-/// "v1.2.3" as numbers that compare in the right order.
-fn parse(version: &str) -> Option<[u32; 3]> {
-    let mut n = version.trim().trim_start_matches('v').split('.').map(|p| p.parse().ok());
+/// "v1.2.3" or "v1.2.3-nightly.202612191430" as numbers that compare in the right order.
+type Number = ([u32; 3], Option<u64>);
+
+fn parse(version: &str) -> Option<Number> {
+    let version = version.trim().trim_start_matches('v');
+    let (version, made) = match version.split_once("-nightly.") {
+        Some((v, made)) => (v, Some(made.parse().ok()?)),
+        None => (version, None),
+    };
+    let mut n = version.split('.').map(|p| p.parse().ok());
     let v = [n.next()??, n.next()??, n.next()??];
-    n.next().is_none().then_some(v)
+    n.next().is_none().then_some((v, made))
+}
+
+/// Whether `version` is newer than `cur`. The two kinds never replace each other.
+fn newer(version: &str, cur: &str) -> bool {
+    parse(version).zip(parse(cur)).is_some_and(|(new, cur)| new.1.is_some() == cur.1.is_some() && new > cur)
 }
 
 pub fn is_newer(version: &str) -> bool {
-    parse(version).zip(parse(VERSION)).is_some_and(|(new, cur)| new > cur)
+    newer(version, VERSION)
+}
+
+/// The nightly to look at: the newest one that is out.
+fn newest_nightly(all: Vec<Release>) -> Option<Release> {
+    let of = |r: &Release| parse(&r.tag_name).filter(|n| n.1.is_some());
+    all.into_iter().filter(|r| r.prerelease && !r.draft && of(r).is_some()).max_by_key(of)
 }
 
 /// Finds the installer of a release, if that's newer than this version.
@@ -78,7 +105,7 @@ fn pick(r: Release) -> Result<Option<Update>> {
         return Ok(None);
     }
     let version = r.tag_name.trim().trim_start_matches('v').to_string();
-    let name = format!("Clipdat-Setup-{version}.exe");
+    let name = format!("{SETUP}{version}.exe");
     let a = r.assets.into_iter().find(|a| a.name == name).ok_or_else(|| anyhow!("version {version} has no installer"))?;
     let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).unwrap_or_default().to_ascii_lowercase();
     if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -96,8 +123,11 @@ fn pick(r: Release) -> Result<Option<Update>> {
 /// The newest release, or `None` if this is it.
 pub async fn check() -> Result<Option<Update>> {
     tokio::task::spawn_blocking(|| {
-        let url = test_server().unwrap_or_else(|| LATEST.into());
+        let url = test_server().unwrap_or_else(|| if NIGHTLY { ALL } else { LATEST }.into());
         let body = agent().get(&url).header("Accept", "application/vnd.github+json").call()?.into_body().read_to_string()?;
+        if NIGHTLY {
+            return newest_nightly(serde_json::from_str(&body).context("unexpected answer")?).map_or(Ok(None), pick);
+        }
         pick(serde_json::from_str(&body).context("unexpected answer")?)
     })
     .await?
@@ -159,7 +189,7 @@ pub async fn download(u: Update, percent: Arc<AtomicU32>) -> Result<PathBuf> {
         // Whatever was there before is from an older or an interrupted update.
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("Clipdat-Setup-{}.exe", u.version));
+        let file = dir.join(format!("{SETUP}{}.exe", u.version));
         let body = agent().get(&u.url).call()?.into_body();
         save(&u, body.into_reader(), &file, &percent)?;
         Ok(file)
@@ -169,7 +199,9 @@ pub async fn download(u: Update, percent: Arc<AtomicU32>) -> Result<PathBuf> {
 
 /// Whether the installer put this copy here. The portable version is updated by hand.
 pub fn installed() -> bool {
-    std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("unins000.exe").is_file())).unwrap_or(false)
+    // Asked with every redraw while there's an update.
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(|| std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("unins000.exe").is_file())).unwrap_or(false))
 }
 
 /// Starts the installer. It replaces this version and opens the new one, so Clipdat has to quit now.
@@ -183,30 +215,58 @@ pub fn install(setup: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// A version no build has, of the kind this one is.
+    const FAR: &str = if NIGHTLY { "999.0.0-nightly.1" } else { "999.0.0" };
+
     fn release(tag: &str, digest: Option<String>, url: &str) -> Release {
-        let name = format!("Clipdat-Setup-{}.exe", tag.trim_start_matches('v'));
-        Release { tag_name: tag.into(), assets: vec![Asset { name, size: 5, digest, browser_download_url: url.into() }] }
+        let name = format!("{SETUP}{}.exe", tag.trim_start_matches('v'));
+        Release { tag_name: tag.into(), draft: false, prerelease: NIGHTLY, assets: vec![Asset { name, size: 5, digest, browser_download_url: url.into() }] }
     }
 
     #[test]
     fn versions_compare_as_numbers() {
         assert!(parse("v0.10.0") > parse("0.9.9"));
-        assert!(is_newer("v999.0.0") && !is_newer(VERSION) && !is_newer("v0.0.1"));
-        for bad in ["", "v1", "1.2", "1.2.3.4", "1.2.3-beta", "latest"] {
-            assert!(!is_newer(bad), "{bad}");
+        assert!(is_newer(FAR) && !is_newer(VERSION) && !is_newer("v0.0.1"));
+        for bad in ["", "v1", "1.2", "1.2.3.4", "1.2.3-beta", "1.2.3-nightly.", "1.2.3-nightly.x", "latest"] {
+            assert!(!newer(bad, "0.0.1") && !newer(bad, "0.0.1-nightly.1"), "{bad}");
         }
+    }
+
+    #[test]
+    fn stable_and_nightly_never_replace_each_other() {
+        assert!(newer("v1.2.0", "1.1.0") && newer("v1.2.0-nightly.202612200000", "1.2.0-nightly.202612191430"));
+        assert!(newer("v1.3.0-nightly.1", "1.2.0-nightly.202612191430"), "the version counts first");
+        assert!(!newer("v9.0.0-nightly.202612200000", "1.1.0"));
+        assert!(!newer("v9.0.0", "1.2.0-nightly.202612191430"));
+    }
+
+    #[test]
+    fn the_newest_nightly_is_found_in_any_order() {
+        let r = |tag: &str, prerelease, draft| Release { tag_name: tag.into(), draft, prerelease, assets: Vec::new() };
+        let all = vec![
+            r("v2.0.0", false, false),
+            r("v1.2.0-nightly.5", true, false),
+            r("v1.2.0-nightly.7", true, false),
+            r("v1.2.0-nightly.6", true, false),
+            r("v1.2.0-nightly.9", true, true),
+            r("v1.2.0-nightly.8", false, false),
+            r("v3.0.0-beta", true, false),
+        ];
+        assert_eq!(newest_nightly(all).unwrap().tag_name, "v1.2.0-nightly.7");
+        assert!(newest_nightly(vec![r("v2.0.0", false, false)]).is_none());
     }
 
     #[test]
     fn only_a_checked_installer_from_our_releases_is_picked() {
         let sum = || Some(format!("sha256:{}", "a".repeat(64)));
-        let ok = format!("{RELEASES}/download/v999.0.0/Clipdat-Setup-999.0.0.exe");
-        assert_eq!(pick(release("v999.0.0", sum(), &ok)).unwrap().unwrap().version, "999.0.0");
+        let tag = format!("v{FAR}");
+        let ok = format!("{RELEASES}/download/{tag}/{SETUP}{FAR}.exe");
+        assert_eq!(pick(release(&tag, sum(), &ok)).unwrap().unwrap().version, FAR);
         assert!(pick(release("v0.0.1", None, &ok)).unwrap().is_none());
-        assert!(pick(release("v999.0.0", None, &ok)).is_err());
-        assert!(pick(release("v999.0.0", Some("sha256:12".into()), &ok)).is_err());
-        assert!(pick(release("v999.0.0", sum(), "https://example.com/setup.exe")).is_err());
-        assert!(pick(Release { tag_name: "v999.0.0".into(), assets: Vec::new() }).is_err());
+        assert!(pick(release(&tag, None, &ok)).is_err());
+        assert!(pick(release(&tag, Some("sha256:12".into()), &ok)).is_err());
+        assert!(pick(release(&tag, sum(), "https://example.com/setup.exe")).is_err());
+        assert!(pick(Release { assets: Vec::new(), ..release(&tag, sum(), &ok) }).is_err());
     }
 
     #[test]

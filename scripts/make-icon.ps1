@@ -1,6 +1,8 @@
 # Renders assets/brand/logo.svg into assets/icon.ico (16-256 px PNG frames) and assets/brand/logo-<n>.png.
-#   pwsh scripts/make-icon.ps1
+#   pwsh scripts/make-icon.ps1            # the stable app's
+#   pwsh scripts/make-icon.ps1 -Nightly   # the same on purple, into assets/icon-nightly.ico
 # Rasterizes once at 1024 px with headless Chrome/Edge, then downsamples each size (bicubic).
+param([switch]$Nightly)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $root = Split-Path -Parent $PSScriptRoot
@@ -12,7 +14,9 @@ if (-not $browser) { throw "Chrome or Edge is needed to render the SVG" }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("clipdat-icon-" + [guid]::NewGuid())
 New-Item -ItemType Directory $tmp | Out-Null
 $big = 1024
-Copy-Item $svg "$tmp\logo.svg"
+$drawing = Get-Content $svg -Raw
+if ($Nightly) { $drawing = $drawing.Replace('#37373d', '#7a52e0').Replace('#121214', '#2c1a66') }
+Set-Content "$tmp\logo.svg" $drawing
 "<!doctype html><html><body style='margin:0;background:transparent'><img src='logo.svg' width='$big' height='$big' style='display:block'></body></html>" |
   Set-Content "$tmp\page.html"
 $url = 'file:///' + "$tmp\page.html".Replace([char]92, '/')
@@ -34,8 +38,10 @@ function Scale([int]$n) {
 
 $sizes = 16, 20, 24, 32, 40, 48, 64, 128, 256
 $frames = foreach ($n in $sizes) { , (Scale $n) }
-[IO.File]::WriteAllBytes((Join-Path $root 'assets\brand\logo-256.png'), $frames[-1])
-[IO.File]::WriteAllBytes((Join-Path $root 'assets\brand\logo-512.png'), (Scale 512))
+if (-not $Nightly) {
+  [IO.File]::WriteAllBytes((Join-Path $root 'assets\brand\logo-256.png'), $frames[-1])
+  [IO.File]::WriteAllBytes((Join-Path $root 'assets\brand\logo-512.png'), (Scale 512))
+}
 $src.Dispose()
 
 # ICO = 6-byte header, a 16-byte directory entry per frame, then the PNG payloads.
@@ -50,6 +56,7 @@ for ($i = 0; $i -lt $sizes.Count; $i++) {
   $offset += $len
 }
 foreach ($f in $frames) { $w.Write($f) }
-[IO.File]::WriteAllBytes((Join-Path $root 'assets\icon.ico'), $ms.ToArray())
+$ico = if ($Nightly) { 'assets\icon-nightly.ico' } else { 'assets\icon.ico' }
+[IO.File]::WriteAllBytes((Join-Path $root $ico), $ms.ToArray())
 Remove-Item $tmp -Recurse -Force
-"assets\icon.ico: $($sizes -join ', ') px"
+"$($ico): $($sizes -join ', ') px"

@@ -4188,6 +4188,7 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        let _draw_stat = DrawStat(std::time::Instant::now());
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -12440,5 +12441,19 @@ mod inspector_tests {
             }
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+}
+
+/// Clipdat: how many frames were drawn and how long that took in all (microseconds), for its
+/// opt-in performance log (`CLIPDAT_PERF`).
+pub static DRAW_STATS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+struct DrawStat(std::time::Instant);
+
+impl Drop for DrawStat {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        DRAW_STATS[0].fetch_add(1, Relaxed);
+        DRAW_STATS[1].fetch_add(self.0.elapsed().as_micros() as u64, Relaxed);
     }
 }

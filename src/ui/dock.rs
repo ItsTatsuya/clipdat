@@ -1,6 +1,6 @@
 //! Clip mode: transport, the timeline with its parts and waveforms, and the size / export row.
 
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{
     canvas, div, fill, img, point, prelude::*, px as raw, rgb, size, AnyElement, Bounds, Context, Div, MouseButton, MouseDownEvent,
@@ -10,6 +10,8 @@ use gpui::{
 use super::{
     anim::mix,
     app::{Clipdat, Drag, Opt, LANES_GAP, LANE_H},
+    parts::Seg,
+    still::Still,
     theme::*,
     widgets::*,
 };
@@ -30,6 +32,8 @@ const LABELS_W: f32 = 152.0;
 pub const NAV_H: f32 = 16.0;
 
 pub const SIZES: [f64; 4] = [10.0, 20.0, 50.0, 500.0];
+/// Id of the "Keep last" menu of a narrow dock.
+pub const KEEP_MENU: &str = "keep-last";
 
 /// 01:23.4, for the flags on the ruler.
 fn tenths(t: f64) -> String {
@@ -69,14 +73,27 @@ impl Clipdat {
     }
 
     fn transport(&self, w: f32, cx: &mut Context<Self>) -> Div {
-        // Narrow windows lose the hints first, then the words.
-        let (keys, total, words) = (w >= 1340., w >= 1200., w >= 1060.);
+        // Narrow windows lose the hints first, then the words. When the row still doesn't fit (the
+        // gap before "Keep last" is gone), the three "Keep last" buttons become one menu, and only
+        // then do the buttons that have a key of their own go. Each comes back once the gap has
+        // room for it again.
+        let (keys, total, words) = (w >= 1500., w >= 1400., w >= 1170.);
+        // What going one step back gives back: the frame and part buttons, or two "Keep last" buttons.
+        const BACK: [f32; 3] = [0., 110., 4. * (34. + 9.)];
+        let mut fit = self.dock_fit.get();
+        match self.probe("dock-gap").map(|b| un(b.size.width)) {
+            Some(gap) if gap <= 2. && fit < 2 => fit += 1,
+            Some(gap) if fit > 0 && gap > BACK[fit as usize] + 12. => fit -= 1,
+            _ => {}
+        }
+        self.dock_fit.set(fit);
+        let (extra, one_last) = (fit < 2, fit >= 1);
         let cut = |id: &'static str, ic: &'static str, label: &'static str, key: &'static str, hint: &'static str, cx: &mut Context<Self>, on: fn(&mut Clipdat)| {
             self.button(id, Some(ic), if words { label } else { "" }, false, cx, move |this, _, _| on(this))
                 .when(keys, |d| d.child(key_cap(key).mr(px(-4.))))
                 .map(tip(hint, match key {
-                    "I" => &["I"],
-                    "O" => &["O"],
+                    "A" => &["A"],
+                    "D" => &["D"],
                     _ => &["N"],
                 }))
         };
@@ -90,9 +107,10 @@ impl Clipdat {
             .flex()
             .items_center()
             .gap(px(9.))
-            .child(self.button("pf", Some("stepb"), "", false, cx, |this, _, _| this.frame_step(false)).map(tip("Previous frame", &[","])))
+            .overflow_hidden()
+            .when(extra, |d| d.child(self.button("pf", Some("stepb"), "", false, cx, |this, _, _| this.frame_step(false)).map(tip("One frame back", &["Z"]))))
             .child(self.play_button("dpp", cx))
-            .child(self.button("nf", Some("stepf"), "", false, cx, |this, _, _| this.frame_step(true)).map(tip("Next frame", &["."])))
+            .when(extra, |d| d.child(self.button("nf", Some("stepf"), "", false, cx, |this, _, _| this.frame_step(true)).map(tip("One frame ahead", &["X"]))))
             .child(
                 div()
                     .ml(px(8.))
@@ -113,22 +131,79 @@ impl Clipdat {
                     .when(total, |d| d.child(div().text_color(text3()).child(format!("/ {}", fmt::long(self.duration))))),
             )
             .when(total, |d| d.child(vline(24.).mr(px(6.))))
-            .child(cut("in", "in", "Set start", "I", "Start this part at the playhead", cx, |t| t.set_in()))
-            .child(cut("out", "out", "Set end", "O", "End this part at the playhead", cx, |t| t.set_out()))
-            .child(self.button("pstart", Some("prev"), "", false, cx, |this, _, _| this.go_to_part(false)).map(tip("Go to this part's start", &["Shift", "I"])))
-            .child(self.button("pend", Some("next"), "", false, cx, |this, _, _| this.go_to_part(true)).map(tip("Go to this part's end", &["Shift", "O"])))
+            .child(cut("in", "in", "Set start", "A", "Start this part at the playhead", cx, |t| t.set_in()))
+            .child(cut("out", "out", "Set end", "D", "End this part at the playhead", cx, |t| t.set_out()))
+            .when(extra, |d| {
+                d.child(self.button("pstart", Some("prev"), "", false, cx, |this, _, _| this.go_to_part(false)).map(tip("Go to this part's start", &["Shift", "A"])))
+                    .child(self.button("pend", Some("next"), "", false, cx, |this, _, _| this.go_to_part(true)).map(tip("Go to this part's end", &["Shift", "D"])))
+            })
             .child(
                 self.button("ploop", Some("loop"), "", self.loop_part, cx, |this, _, _| this.toggle_loop())
-                    .map(tip(if self.loop_part { "Stop looping this part" } else { "Play this part over and over" }, &["L"])),
+                    .map(tip(if self.loop_part { "Stop looping this part" } else { "Play this part over and over" }, &["R"])),
             )
+            .child({
+                let speed = self.speed();
+                let off = (speed - 1.0).abs() > 1e-3;
+                let fixed = self.mode == Mode::Lossless;
+                self.button("speed", None, super::app::fmt_speed(speed), off, cx, move |this, _, _| {
+                    if fixed {
+                        return this.osd("Original quality keeps the recording's speed");
+                    }
+                    let now = this.speed();
+                    let at = super::app::SPEEDS.iter().position(|s| (s - now).abs() < 1e-3).unwrap_or(3);
+                    let opts = super::app::SPEEDS
+                        .iter()
+                        .map(|s| {
+                            let o = Opt::new(super::app::fmt_speed(*s));
+                            match *s {
+                                v if v < 1.0 => o.desc("Slow motion"),
+                                v if v > 1.0 => o.desc("Sped up"),
+                                _ => o.desc("As recorded"),
+                            }
+                        })
+                        .collect();
+                    this.open_menu("speed", opts, at, std::rc::Rc::new(|this, i, _, cx| {
+                        this.set_speed(super::app::SPEEDS[i]);
+                        cx.notify();
+                    }));
+                })
+                .px(px(12.))
+                // Where its menu opens.
+                .child(self.probe_el("speed"))
+                .when(fixed, |d| d.opacity(0.4))
+                .when(!self.menu.as_ref().is_some_and(|m| m.id == "speed"), |d| {
+                    d.map(tip(if fixed { "Original quality keeps the recording's speed" } else { "How fast the clip plays. The sound keeps its pitch" }, &["[", "]"]))
+                })
+            })
             .child(cut("seg", "plus", "Add part", "N", "Add another part of the recording to the clip", cx, |t| t.new_segment()))
-            .child(div().flex_1())
-            .when(total, |d| d.child(div().mr(px(4.)).whitespace_nowrap().text_color(text2()).child("Keep last")))
-            .child(last("l15", "15 s", 15., cx))
-            .child(last("l30", "30 s", 30., cx))
-            .child(last("l60", "1 min", 60., cx))
+            .child(div().relative().flex_1().min_w(px(0.)).h(px(10.)).child(self.probe_box("dock-gap")))
+            .when(total && !one_last, |d| d.child(div().mr(px(4.)).whitespace_nowrap().text_color(text2()).child("Keep last")))
+            .when(!one_last, |d| d.child(last("l15", "15 s", 15., cx)).child(last("l30", "30 s", 30., cx)).child(last("l60", "1 min", 60., cx)))
+            .when(one_last, |d| d.child(self.keep_last_menu(cx)))
             .when(total, |d| d.child(vline(24.).mx(px(6.))))
             .child(self.button("dclose", Some("down"), "", false, cx, |this, _, _| this.set_clip_mode(false)).map(tip("Back to watching", &["C"])))
+    }
+
+    /// "Keep last" as one button with a menu, for a narrow window.
+    fn keep_last_menu(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let open = self.menu.as_ref().is_some_and(|m| m.id == KEEP_MENU);
+        self.button(KEEP_MENU, None, "Keep last", false, cx, |this, _, cx| {
+            if this.menu.as_ref().is_some_and(|m| m.id == KEEP_MENU) {
+                this.close_menu();
+                return;
+            }
+            const LAST: [(f64, &str); 3] = [(15., "15 s"), (30., "30 s"), (60., "1 min")];
+            let opts = LAST.iter().map(|(_, l)| Opt::new(*l)).collect();
+            this.open_menu(KEEP_MENU, opts, usize::MAX, std::rc::Rc::new(|this, i, _, cx| {
+                this.clip_last(LAST[i].0);
+                cx.notify();
+            }));
+            cx.notify();
+        })
+        .pr(px(9.))
+        .child(chevron(self.glide("keep-open", 0., open as u8 as f32, 160)))
+        .child(self.probe_el(KEEP_MENU))
+        .when(!open, |d| d.map(tip("Clip the last moments of the recording", &[])))
     }
 
     /// Zoom, and a checkbox next to every waveform.
@@ -174,7 +249,7 @@ impl Clipdat {
             v.push(((Mode::Size, self.mb), format!("{} MB", self.mb).into()));
         }
         v.push(((Mode::Quality, 0.0), "Best quality".into()));
-        v.push(((Mode::Lossless, 0.0), "Original".into()));
+        v.push(((Mode::Lossless, 0.0), "Original quality".into()));
         v.push(((Mode::Audio, 0.0), "Audio only".into()));
         v
     }
@@ -183,9 +258,16 @@ impl Clipdat {
         let target = (self.mode, if self.mode == Mode::Size { self.mb } else { 0.0 });
         let set = |this: &mut Clipdat, (mode, mb): (Mode, f64)| {
             this.mode = mode;
+            if mode == Mode::Audio && this.settings.adv.acodec == "none" {
+                // Only sound, and none of it: that was about the last clip.
+                this.settings.adv.acodec = export::Adv::default().acodec;
+            }
             if mode == Mode::Size {
                 this.mb = mb;
             }
+            // Play at the speed the export will have: an original-quality one keeps the recording's.
+            let speed = this.speed();
+            this.mpv_set("speed", serde_json::json!(speed));
         };
         let files = if self.merge { 1 } else { self.segs.len() };
         let secs = self.total_duration();
@@ -230,14 +312,14 @@ impl Clipdat {
             })
             .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(self.verdict(w >= 960.)))
             .child(
-                self.button("opts", Some("tune"), if w >= 960. { "Options" } else { "" }, false, cx, |this, _, _| this.sheet_open = !this.sheet_open)
+                self.button("opts", Some("tune"), if w >= 960. { "Options" } else { "" }, false, cx, |this, _, _| this.open_sheet(!this.sheet_open))
                     .map(tip("Format, sound, file name and more", &["E"])),
             )
             .child(
                 self.button("go", Some("export"), label, true, cx, |this, w, cx| this.start_export(w, cx))
                     .font_features(tnum())
                     .when(!ready, |d| d.opacity(0.45))
-                    .map(tip("Export with these settings", &["Ctrl", "E"])),
+                    .map(tip("Export with these options", &["Ctrl", "E"])),
             )
     }
 
@@ -248,10 +330,11 @@ impl Clipdat {
         if self.mode == Mode::Size && !plan.ok {
             return warn(format!("Too long for {} MB", self.mb));
         }
-        if self.snaps_to_keyframe(self.act) {
-            let off = self.segs.get(self.act).filter(|_| !self.keyframes.is_empty()).map_or(0.0, |g| g.a - self.keyframe_before(g.a));
-            if off > 0.05 {
-                return warn(format!("When joined, part {} starts {off:.1} s earlier", self.act + 1));
+        if !self.keyframes.is_empty() {
+            let off = |i: usize| self.segs.get(i).filter(|_| self.snaps_to_keyframe(i)).map_or(0.0, |g| g.a - self.keyframe_before(g.a));
+            // The picked part first, then any other.
+            if let Some(i) = std::iter::once(self.act).chain(0..self.segs.len()).find(|i| off(*i) > 0.05) {
+                return warn(format!("When joined, part {} starts {:.1} s earlier", i + 1, off(i)));
             }
         }
         let src = self.info.as_ref().map_or(1080, |i| i.height);
@@ -308,15 +391,41 @@ impl Clipdat {
 
     /// The clip's shape, next to the video.
     pub fn shape_switch(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(i) = self.info.as_ref().filter(|_| !matches!(self.mode, Mode::Lossless | Mode::Audio)) else { return div().into_any_element() };
+        let Some(i) = self.info.as_ref().filter(|_| self.mode != Mode::Audio) else { return div().into_any_element() };
+        // An original-quality export keeps the whole picture; picking a shape moves it to Best quality.
+        let lossless = self.mode == Mode::Lossless;
         let (_, top, bottom) = self.video_inset();
         // Phone videos are upright already.
         let (w, h) = if i.rotated { (i.height, i.width) } else { (i.width, i.height) };
-        let full = if (w as f64 / h.max(1) as f64 - 16.0 / 9.0).abs() < 0.02 { "16:9" } else { "Full" };
+        // A standard shape is named; anything else is just the whole picture.
+        let full = ratio_name(w, h).unwrap_or("Full");
+        // A crop to the shape the video already has would change nothing, so it isn't offered twice.
+        let shown: Vec<_> = [
+            ("src", full, "The whole picture"),
+            ("11", "1:1", "Square, from the middle"),
+            ("916", "9:16", "Upright for phones, from the middle"),
+            ("hud", "HUD", "Layouts: the gameplay with the kill feed, scoreboard or minimap placed on top"),
+        ]
+        .into_iter()
+        .filter(|(v, l, _)| *v == "src" || *l != full)
+        .collect();
         // A layout is a shape of its own here.
-        let current = if self.settings.adv.layout.is_some() { "hud".to_string() } else { self.settings.adv.crop.clone() };
-        let at = ["src", "11", "916", "hud"].iter().position(|v| *v == current).map(|i| 4. + i as f32 * 38.);
-        let at = at.map(|y| self.glide("shape-at", y, y, 190));
+        let mut current = if lossless {
+            "src".to_string()
+        } else if self.settings.adv.layout.is_some() {
+            "hud".to_string()
+        } else {
+            self.settings.adv.crop.clone()
+        };
+        if !shown.iter().any(|(v, _, _)| *v == current) {
+            current = "src".into();
+        }
+        // Where the picked one is, as laid out last time: the pill sits exactly on it.
+        let at = shown.iter().position(|(v, _, _)| *v == current).and_then(|i| Some((self.probe("shape")?, self.probe(("shape-item", i))?)));
+        let at = at.map(|(all, b)| {
+            let y = un(b.origin.y - all.origin.y);
+            self.glide("shape-at", y, y, 190)
+        });
         div()
             .absolute()
             .top(px(top))
@@ -335,17 +444,11 @@ impl Clipdat {
                     .flex_col()
                     .gap(px(2.))
                     .children(panel_face(19.))
+                    .child(self.probe_box("shape"))
                     .when_some(at, |d, y| d.child(div().absolute().top(px(y)).left(px(4.)).w(px(54.)).h(px(36.)).rounded(px(15.)).bg(rgb(0x46454b))))
-                    .children([
-                        ("src", full, "The whole picture"),
-                        ("11", "1:1", "Square, from the middle"),
-                        ("916", "9:16", "Upright for phones, from the middle"),
-                        ("hud", "HUD", "Layouts: the gameplay with the kill feed, scoreboard or minimap placed on top"),
-                    ]
-                    .into_iter()
-                    .map(|(v, l, hint)| {
+                    .children(shown.into_iter().enumerate().map(|(i, (v, l, hint))| {
+                        // Straight from what's picked, so no label is left lit by an earlier pick.
                         let on = (current == v) as u8 as f32;
-                        let on = self.glide(SharedString::from(format!("shape-{v}")), on, on, 160);
                         div()
                             .id(v)
                             .relative()
@@ -359,20 +462,20 @@ impl Clipdat {
                             .text_color(mix(text2(), text(), on))
                             .cursor_pointer()
                             .hover(|s| s.text_color(text()))
+                            .child(self.probe_box(("shape-item", i)))
                             .child(l)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if v == "hud" {
                                     this.layout_menu = !this.layout_menu;
+                                    this.layout_del = None;
                                     cx.notify();
                                     return;
                                 }
                                 this.layout_menu = false;
-                                this.settings.layout_id = None;
-                                this.settings.adv.layout = None;
-                                this.settings.adv.crop = v.into();
+                                this.pick_shape(v);
                                 this.changed(cx);
                             }))
-                            .map(tip(hint, &[]))
+                            .when(!(v == "hud" && self.layout_menu), |d| d.map(tip(hint, &[])))
                     })),
             )
             .into_any_element()
@@ -585,12 +688,18 @@ impl Clipdat {
         let n = (width / TILE_W).round().max(1.0) as usize;
         let tile = width / n as f32;
         let x_of = |t: f64| ((t - v0) / span) as f32 * width;
-        let mut sorted = self.segs.clone();
-        sorted.sort_by(|a, b| a.a.total_cmp(&b.a));
+        // They're kept in order; only copied to sort them when they aren't.
+        let sorted: std::borrow::Cow<[Seg]> = if self.segs.is_sorted_by(|a, b| a.a <= b.a) {
+            std::borrow::Cow::Borrowed(&self.segs)
+        } else {
+            let mut v = self.segs.clone();
+            v.sort_by(|a, b| a.a.total_cmp(&b.a));
+            std::borrow::Cow::Owned(v)
+        };
         // The gaps reach under the handles, so nothing bright shows behind their round corners.
         let mut gaps = Vec::new();
         let mut from = 0.0;
-        for g in &sorted {
+        for g in sorted.iter() {
             let (a, b) = (x_of(g.a), x_of(g.b));
             if a + HANDLE_W > from {
                 gaps.push((from, a + HANDLE_W));
@@ -598,7 +707,7 @@ impl Clipdat {
             from = f32::max(from, b - HANDLE_W);
         }
         gaps.push((from, width));
-        let dots: Vec<f64> = if self.mode == Mode::Lossless && self.keyframes.len() < 2 * width as usize { self.keyframes.clone() } else { Vec::new() };
+        let dots: Arc<[f64]> = if self.mode == Mode::Lossless && self.keyframes.len() < 2 * width as usize { self.keyframes.clone() } else { Arc::from([]) };
         div()
             .absolute()
             .top_0()
@@ -610,11 +719,18 @@ impl Clipdat {
             .children((0..n).map(|i| {
                 let t = v0 + (i as f64 + 0.5) / n as f64 * span;
                 let round = |d: Div| d.when(i == 0, |d| d.rounded_l(px(13.))).when(i == n - 1, |d| d.rounded_r(px(13.)));
-                round(div().w(px(tile)).h_full().flex_none().bg(rgb(0x17171a))).when_some(fmt::nearest(&self.thumbs, t), |d, th| {
-                    let there = super::home::ready(&th.path, window, cx) as u8 as f32;
-                    let e = self.glide(SharedString::from(th.path.clone()), there, there, 200);
-                    let pic = img(PathBuf::from(&th.path)).size_full().object_fit(ObjectFit::Cover).opacity(e);
-                    d.child(pic.when(i == 0, |d| d.rounded_l(px(13.))).when(i == n - 1, |d| d.rounded_r(px(13.))))
+                round(div().w(px(tile)).h_full().flex_none().bg(rgb(0x17171a))).when_some(self.thumb_at(t), |d, th| {
+                    // Read at the size the strip shows it, and given back when the file closes
+                    // (GPUI's own loader would keep each at full size for good).
+                    let source = Still::source(&th.path, STRIP_H, window);
+                    let pic = Still::at(&source, window, cx);
+                    self.stills.borrow_mut().insert(source);
+                    let there = pic.is_some() as u8 as f32;
+                    let e = self.glide_light(gpui::ElementId::NamedInteger("thumb".into(), th.t.to_bits()), there, there, 200);
+                    d.when_some(pic, |d, pic| {
+                        let pic = img(pic).size_full().object_fit(ObjectFit::Cover).opacity(e);
+                        d.child(pic.when(i == 0, |d| d.rounded_l(px(13.))).when(i == n - 1, |d| d.rounded_r(px(13.))))
+                    })
                 })
             }))
             .children(gaps.into_iter().map(|(a, b)| {
@@ -635,10 +751,10 @@ impl Clipdat {
                     |_, _, _| {},
                     move |b, _, window, _| {
                         let w = f32::from(b.size.width);
-                        for t in dots.iter().filter(|t| (v0..=v0 + span).contains(t)) {
+                        window.paint_layer(|window| for t in dots.iter().filter(|t| (v0..=v0 + span).contains(t)) {
                             let x = b.origin.x + raw(((*t - v0) / span) as f32 * w - 1.);
                             window.paint_quad(fill(Bounds::new(point(x, b.origin.y), size(raw(2.), raw(4.))), white().opacity(0.6)));
-                        }
+                        })
                     },
                 )
                 .absolute()
@@ -651,7 +767,7 @@ impl Clipdat {
         let d = self.duration.max(0.001);
         div().absolute().top(px(top)).left_0().right_0().children((0..self.lanes).map(|i| {
             let color = if picked.contains(&i) { rgb(0x8d8c94) } else { rgb(0x39393d) };
-            let wave = self.waves.get(i).cloned().unwrap_or_default();
+            let wave: Arc<[u8]> = self.waves.get(i).cloned().unwrap_or_else(|| Arc::from([]));
             div().absolute().top(px(i as f32 * LANE_H)).left_0().right_0().h(px(LANE_H - 5.)).rounded(px(7.)).bg(rgb(0x141416)).child(
                 canvas(
                     |_, _, _| {},
@@ -681,7 +797,7 @@ impl Clipdat {
 
     /// One part of the clip: drag its ends, its middle, or click it to go there.
     #[allow(clippy::too_many_arguments)]
-    fn part(&self, i: usize, a: f32, b: f32, secs: f64, width: f32, height: f32, cx: &mut Context<Self>) -> Div {
+    fn part(&self, i: usize, a: f32, b: f32, secs: f64, width: f32, height: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let active = i == self.act;
         let many = self.segs.len() > 1;
         let edge = if active { white() } else { rgb(0x8f8e96).into() };
@@ -712,8 +828,11 @@ impl Clipdat {
         // Stays in view when the start of the part is scrolled out.
         let shift = (-a).clamp(0., (w - 130.).max(0.));
         let label = if w > 112. { Some(format!("{} · {secs:.1} s", i + 1)) } else if w > 52. { Some(format!("{}", i + 1)) } else { None };
-        let remove = many && active && w > 130.;
+        let hovered = self.hover(&("part-box", i).into()) > 0.01;
+        let remove = many && (active || hovered) && w > 76.;
         div()
+            .id(("part-box", i))
+            .map(self.hoverable(("part-box", i).into()))
             .absolute()
             .top_0()
             .left(px(a))
@@ -781,4 +900,26 @@ impl Clipdat {
             }))
             .map(tip("Remove this part", &["Del"]))
     }
+}
+
+/// The usual name of a picture's shape, if it has one.
+fn ratio_name(w: u32, h: u32) -> Option<&'static str> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let r = w as f64 / h as f64;
+    // 21:9 screens are really 64:27 (2560×1080) or 43:18 (3440×1440).
+    const NAMES: [(f64, &str); 10] = [
+        (16. / 9., "16:9"),
+        (9. / 16., "9:16"),
+        (1., "1:1"),
+        (4. / 3., "4:3"),
+        (3. / 4., "3:4"),
+        (64. / 27., "21:9"),
+        (43. / 18., "21:9"),
+        (16. / 10., "16:10"),
+        (4. / 5., "4:5"),
+        (3. / 2., "3:2"),
+    ];
+    NAMES.iter().find(|(v, _)| (r / v - 1.).abs() < 0.012).map(|(_, n)| *n)
 }

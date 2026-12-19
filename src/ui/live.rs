@@ -59,7 +59,7 @@ impl Render for Live {
             let app = app.read(cx);
             root = root.child(shapes.absolute().size_full()).when(app.layered, |d| d.children(app.live_previews(&mut self.glides)));
         }
-        if self.glides.end_frame() {
+        if self.glides.end_frame() != super::anim::Next::Idle {
             window.request_animation_frame();
         }
         #[cfg(debug_assertions)]

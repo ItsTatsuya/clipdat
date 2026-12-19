@@ -24,11 +24,12 @@ src/
   main.rs            app bootstrap, theme, window
   planner.rs         fit-to-size planner (resolution/fps/bitrate ladder)
   fmt.rs             time/size formatting
+  channel.rs         stable or nightly: version and every name that differs
   backend/           mpv IPC, ffprobe/thumbnails, export jobs, GPU detection,
                      settings, single instance, Windows integration
   ui/                GPUI views: recordings, player, clip dock, clip options, settings
 installer/clipdat.iss  Inno Setup script (per-user installer)
-scripts/             fetch-deps, build-mpv, make-icon, package
+scripts/             fetch-deps, build-mpv, make-icon, package, release
 ```
 
 ## Build
@@ -51,7 +52,7 @@ pwsh scripts/package.ps1        # dist/Clipdat-Setup-<ver>.exe + dist/Clipdat-po
 
 `package.ps1` uses an installed copy of Inno Setup 6 or 7. If there isn't one, it downloads Inno Setup into `build/inno` the first time. `.cargo/config.toml` links the C runtime statically, so users don't need the Visual C++ Redistributable.
 
-To change the logo, edit `assets/brand/logo.svg`, then run `pwsh scripts/make-icon.ps1`. That regenerates `assets/icon.ico` and the PNGs.
+To change the logo, edit `assets/brand/logo.svg`, then run `pwsh scripts/make-icon.ps1`. That regenerates `assets/icon.ico` and the PNGs. `-Nightly` makes the purple `assets/icon-nightly.ico` from the same logo.
 
 ## Upgrading GPUI
 
@@ -118,15 +119,52 @@ The sample has to be 1440p with at least two audio tracks, 30 s or longer, with 
 
 `every_advanced_option_is_accepted` runs every choice in the Advanced panel through the bundled ffmpeg. Run it after updating FFmpeg, because major versions drop NVENC options and filters.
 
+## Stable and nightly
+
+| | Stable | Nightly |
+|---|---|---|
+| For | everyone | people who install it on purpose |
+| Version | `1.2.3`, from `Cargo.toml` | `1.2.4-nightly.202612191430`: the version being worked on and the time (UTC) |
+| On GitHub | the latest release | a pre-release |
+| Updates to | newer stable versions | newer nightlies |
+| App | Clipdat, `clipdat.exe` | Clipdat Nightly, `clipdat-nightly.exe` |
+
+They are two apps that install side by side. Settings, caches, the single-instance pipe, file types and the installer's id are all separate, so a broken nightly can't harm an installed Clipdat. On its first start the nightly copies Clipdat's settings, without changing them.
+
+The names are in `src/channel.rs` and `installer/clipdat.iss`, and a test compares the two. **Never change the stable names:** every installed copy finds its updates and its settings by them. `build.rs` takes the channel from `CLIPDAT_CHANNEL` and `CLIPDAT_VERSION`, which `package.ps1` sets. A plain `cargo build` is stable.
+
+## Releasing
+
+Commit and push first. A release is always made from what is on GitHub.
+
+```powershell
+pwsh scripts/release.ps1 nightly                    # notes: the commits since the last release
+pwsh scripts/release.ps1 stable -Notes notes.md     # from main, with a new version in Cargo.toml
+pwsh scripts/release.ps1 nightly -DryRun            # everything except publishing, also with uncommitted changes
+```
+
+The script runs the tests, builds, starts the app once and asks before it publishes. The files go into a draft first, and their checksums are compared. At the end it checks what `/releases/latest` offers. If a nightly shows up there, it's taken back. Close Clipdat Nightly (or Clipdat, for a stable release) before you start.
+
+A good order: publish a nightly, use it for a few days, then raise the version in `Cargo.toml` and release stable from the same code.
+
+**If a release turns out to be bad**, stop offering it, then release a fix with a higher version. Nobody who has the bad one gets an older version back, because the app never goes down in version.
+
+```powershell
+gh release edit v1.2.3 --draft      # works for both channels; stable copies are offered the release before it again
+```
+
+Saved settings have to stay readable in both directions, because someone may go back to an older installer by hand. Add fields with a default, and don't give an old field a new meaning.
+
 ## Updates
 
-The app asks GitHub for the latest release once a day (`src/backend/update.rs`). To be offered, a release needs a tag like `v1.2.3` that matches `Cargo.toml`, and `Clipdat-Setup-1.2.3.exe` as `scripts/package.ps1` names it. GitHub adds the checksum by itself; without one the update is refused. Drafts and pre-releases are ignored. Dev builds read `CLIPDAT_UPDATE_URL`, to try an update from another server.
+The app asks GitHub once a day (`src/backend/update.rs`). Stable asks for the latest release, which is never a draft or a pre-release, and only takes a tag like `v1.2.3` with `Clipdat-Setup-1.2.3.exe`. Nightly reads the list of releases and takes the newest `v1.2.4-nightly.…` with its `Clipdat-Nightly-Setup-….exe`. GitHub adds the checksum by itself; without one the update is refused. Dev builds read `CLIPDAT_UPDATE_URL`, to try an update from another server.
 
 ## Opening fast
 
 - mpv compiles its shaders once and keeps them in `<cache>/shaders`. The first video after an install or a cleared cache takes longer.
 - ffprobe's answer is kept in `<cache>/posters/<key>/info.json`, so a recording listed on the start screen opens without waiting for it.
 - Nothing is behind the video: where mpv hasn't drawn, the desktop shows through. The start screen therefore stays up until mpv reports its first picture (350 ms at most), and `video_inset` / `place_video` keep the video's window from shrinking before the interface is drawn around it.
+- The timeline's thumbnails and waveforms are made by two ffmpeg runs, and shown while they're being made (`media::strip`). Don't merge them into one run: that reads the whole file, where each alone skips what it doesn't need in an MP4. On a 1.7 GB recording that was 1677 MB instead of 59 MB and 253 MB, and took 3 to 25 s, depending on the disk. An MKV is always read whole.
 - While the mouse rests on a recording, `prime` (`app.rs`) already loads it: hidden, muted and repeating its first 0.2 s, for at most 6 s. Being paused would not be enough. An idle graphics card only wakes up once a video plays, and that stalls the screen for 0.1 to 0.2 s.
 
 ## Drawing little
@@ -138,6 +176,13 @@ GPUI draws a whole view again when anything in it changes, so the aim is to chan
 - There is no ticking. `arm_tick` sets one timer for whatever ends by itself next: a message, the controls, a download's progress. Something new that disappears after a time has to be added there.
 - Cards outside the window aren't built (`home.rs`), and their stills are scaled down to what is shown (`still.rs`).
 - Many small shapes that don't overlap belong in one `window.paint_layer`, or GPUI compares each with all others.
+- A progress report moves an export's bar by a pixel or less, so `job_cards` only animates real jumps. An animation that is restarted by every report would draw the whole interface for as long as the export runs.
+
+## Layout filters
+
+mpv runs a layout's filter graph live, so it has to keep up with the video. Whatever is the same in every frame (corner masks, traced outlines, shadows) is made once, as a source of a single picture (`color=…:r=1:d=1`, or `trim=end_frame=1` on the first frame). `alphamerge` and `overlay` keep the last picture they got. Never let such a source run on, not even at one frame a second: after a seek to 10:00, mpv would first make 600 of them.
+
+`fps` comes first in an export's filters, so frames that are dropped anyway aren't filtered.
 
 Builds with debug assertions log every redraw to the file in `CLIPDAT_PROF`: when (ms), how long building it took (µs), and `w` for the window or `l` for the live layer.
 

@@ -1,6 +1,6 @@
 [package]
 name = "clipdat"
-version = "1.1.0"
+version = "1.2.0"
 description = "Clipdat - native video player and clipper"
 license = "MIT"
 repository = "https://github.com/ItsTatsuya/clipdat"
@@ -20,6 +20,7 @@ tokio = { version = "1", features = ["process", "io-util", "net", "time", "sync"
 raw-window-handle = "0.6"
 dirs = "7"
 smol = "2"
+futures = "0.3"
 winreg = "0.56"
 ureq = { version = "3.6", default-features = false, features = ["native-tls", "platform-verifier"] }
 sha2 = "0.11"
@@ -80,3 +81,10 @@ lto = "thin"
 opt-level = 3
 panic = "abort"
 strip = true
+
+# Release speed with symbols, for profilers: `cargo build --profile profiling`.
+# Dev builds run the layout and paint code at opt-level 1 and look slower than the app is.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false

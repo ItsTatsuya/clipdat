@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{export::Adv, media::AudioTrack};
+use crate::channel::{NAME, NIGHTLY};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -70,7 +71,7 @@ pub fn audio_layout(audio: &[AudioTrack]) -> String {
 }
 
 /// Bumped when defaults change in a way that should reach existing users (see `migrate`).
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
@@ -120,9 +121,13 @@ pub struct Settings {
     pub presets: Vec<Preset>,
     pub positions: BTreeMap<String, f64>,
     pub counters: BTreeMap<String, u32>,
-    /// Clips made of several parts of the picture (see `layout.rs`), and the one in use.
+    /// Clips made of several parts of the picture (see `layout.rs`), and the one each game uses.
+    /// Recordings whose name doesn't tell the game share the key "".
     pub layouts: Vec<crate::backend::layout::Layout>,
-    pub layout_id: Option<u64>,
+    pub game_layouts: BTreeMap<String, u64>,
+    /// Up to version 2 there was one for every game. Only read, by `migrate`.
+    #[serde(skip_serializing)]
+    layout_id: Option<u64>,
 }
 
 impl Default for Settings {
@@ -166,6 +171,7 @@ impl Default for Settings {
             positions: BTreeMap::new(),
             counters: BTreeMap::new(),
             layouts: Vec::new(),
+            game_layouts: BTreeMap::new(),
             layout_id: None,
         }
     }
@@ -178,7 +184,7 @@ fn data_override() -> Option<PathBuf> {
 
 fn path() -> PathBuf {
     data_override()
-        .unwrap_or_else(|| dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Clipdat"))
+        .unwrap_or_else(|| dirs::config_dir().unwrap_or_else(std::env::temp_dir).join(NAME))
         .join("settings.json")
 }
 
@@ -187,18 +193,33 @@ pub fn folder() -> PathBuf {
 }
 
 pub fn cache_dir() -> PathBuf {
-    data_override().unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Clipdat"))
+    data_override().unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join(NAME))
 }
 
 impl Settings {
     pub fn load() -> Settings {
-        let Ok(json) = std::fs::read_to_string(path()) else { return Settings::default() };
+        let Ok(json) = std::fs::read_to_string(path()) else { return Settings::first() };
         let mut s: Settings = serde_json::from_str(&json).unwrap_or_else(|_| {
             // The next save would overwrite it: keep a copy, it may hold presets worth saving.
             let _ = std::fs::copy(path(), path().with_extension("json.bad"));
             Settings::default()
         });
         s.migrate();
+        s
+    }
+
+    /// For the very first start. A nightly begins with a copy of the stable version's settings, if
+    /// there are any. From then on each has its own.
+    fn first() -> Settings {
+        let stable = || std::fs::read_to_string(dirs::config_dir()?.join("Clipdat").join("settings.json")).ok();
+        if NIGHTLY && data_override().is_none() { stable().map_or_else(Settings::default, |json| Settings::copied(&json)) } else { Settings::default() }
+    }
+
+    fn copied(json: &str) -> Settings {
+        let mut s: Settings = serde_json::from_str(json).unwrap_or_default();
+        s.migrate();
+        // About the other one's updates.
+        (s.update_checked, s.update_found) = (0, String::new());
         s
     }
 
@@ -223,7 +244,29 @@ impl Settings {
                 (a.spatial_aq, a.aq_strength) = (new.spatial_aq, new.aq_strength);
             }
         }
+        if self.version < 3 {
+            // A layout is mostly named after its game.
+            if let Some(l) = self.layout_id.take().and_then(|id| self.layouts.iter().find(|l| l.id == id)) {
+                self.game_layouts.insert(l.name.clone(), l.id);
+                self.game_layouts.insert(String::new(), l.id);
+            }
+        }
         self.version = VERSION;
+    }
+
+    /// Uses a layout for a game from now on, or none.
+    pub fn set_layout(&mut self, game: &str, id: Option<u64>) {
+        match id {
+            Some(id) => _ = self.game_layouts.insert(game.into(), id),
+            None => _ = self.game_layouts.remove(game),
+        }
+    }
+
+    /// Deletes a layout. The games that used it use none then.
+    pub fn delete_layout(&mut self, id: u64) -> Option<crate::backend::layout::Layout> {
+        let at = self.layouts.iter().position(|l| l.id == id)?;
+        self.game_layouts.retain(|_, l| *l != id);
+        Some(self.layouts.remove(at))
     }
 
     /// Everything back to how it came, except folders, presets and what's remembered per recording.
@@ -285,5 +328,30 @@ mod tests {
         let mut s: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         s.migrate();
         assert_eq!(s.adv.peak, 1.15);
+    }
+
+    #[test]
+    fn every_game_has_its_own_layout() {
+        use crate::backend::layout::Layout;
+        let mut l = Layout { id: 7, name: "Valorant".into(), ..Layout::default() };
+        let mut s = Settings { version: 2, layouts: vec![l.clone()], layout_id: Some(7), ..Settings::default() };
+        s.migrate();
+        assert_eq!(s.game_layouts, BTreeMap::from([("Valorant".to_string(), 7), (String::new(), 7)]));
+        l.id = 8;
+        s.layouts.push(l);
+        s.set_layout("Fortnite", Some(8));
+        s.set_layout("", None);
+        let mut s: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        s.migrate();
+        assert_eq!(s.game_layouts, BTreeMap::from([("Fortnite".to_string(), 8), ("Valorant".to_string(), 7)]));
+        assert_eq!(s.delete_layout(7).map(|l| l.id), Some(7));
+        assert_eq!(s.game_layouts, BTreeMap::from([("Fortnite".to_string(), 8)]));
+    }
+
+    #[test]
+    fn a_copy_leaves_out_the_updates() {
+        let s = Settings::copied(r#"{"volume": 40, "updateChecked": 5, "updateFound": "9.9.9"}"#);
+        assert_eq!((s.volume, s.update_checked, s.update_found.as_str()), (40.0, 0, ""));
+        assert_eq!(Settings::copied("{broken").volume, Settings::default().volume);
     }
 }

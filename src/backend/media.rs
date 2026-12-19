@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -150,6 +150,21 @@ pub async fn probe_once(cache_root: &Path, path: &str) -> Result<MediaInfo> {
     Ok(info)
 }
 
+/// `keyframes`, remembered per file: finding them reads all of it.
+pub async fn keyframes_once(cache_root: &Path, path: &str) -> Result<Vec<f64>> {
+    let file = cache_root.join("posters").join(cache_key(path)).join("keys.json");
+    if let Some(k) = tokio::fs::read(&file).await.ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+        return Ok(k);
+    }
+    let keys = keyframes(path).await?;
+    if let (Some(dir), Ok(json)) = (file.parent(), serde_json::to_vec(&keys)) {
+        if !keys.is_empty() && tokio::fs::create_dir_all(dir).await.is_ok() {
+            let _ = tokio::fs::write(&file, json).await;
+        }
+    }
+    Ok(keys)
+}
+
 /// Presentation times of every video keyframe (reads packets only, no decoding).
 pub async fn keyframes(path: &str) -> Result<Vec<f64>> {
     let mut child = sidecar_cmd("ffprobe")?
@@ -172,7 +187,9 @@ pub async fn keyframes(path: &str) -> Result<Vec<f64>> {
             }
         }
     }
-    child.wait().await?;
+    if !child.wait().await?.success() {
+        return Err(anyhow!("ffprobe couldn't read the keyframes"));
+    }
     out.sort_by(f64::total_cmp);
     out.dedup();
     Ok(out)
@@ -238,6 +255,8 @@ pub struct Recording {
     pub duration: f64,
     pub tracks: usize,
     pub poster: Option<String>,
+    /// The same still at the size of a card, if it was made (older caches only have `poster`).
+    pub card: Option<String>,
 }
 
 /// The newest `count` videos in `dir` and the folders directly inside it (recorders like to sort
@@ -256,7 +275,7 @@ pub fn recent(dir: &Path, skip: &Path, count: usize) -> Vec<Recording> {
                 }
             } else if m.len() > 0 && is_video(&p) {
                 if let Ok(modified) = m.modified() {
-                    out.push(Recording { path: p.to_string_lossy().into_owned(), modified, size: m.len(), duration: 0.0, tracks: 0, poster: None });
+                    out.push(Recording { path: p.to_string_lossy().into_owned(), modified, size: m.len(), duration: 0.0, tracks: 0, poster: None, card: None });
                 }
             }
         }
@@ -266,17 +285,40 @@ pub fn recent(dir: &Path, skip: &Path, count: usize) -> Vec<Recording> {
     out
 }
 
+/// When `dir` and the folders directly in it last changed: a new or deleted recording changes
+/// them, so an unchanged list means the start screen's list is still right.
+pub fn folder_stamps(dir: &Path) -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
+    let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let mut out = vec![(dir.to_path_buf(), stamp(dir))];
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        out.extend(entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| {
+            let p = e.path();
+            let t = stamp(&p);
+            (p, t)
+        }));
+    }
+    out.sort();
+    out
+}
+
 /// Adds a still from the middle of the video, and its length. Cached per file.
+///
+/// Two sizes come out of one run: the large one for the first card, and one at about the height a
+/// card shows it, which is a quarter of the pixels to read and keep. The cache isn't pruned here:
+/// `prune_posters` does that once after a whole list.
 pub async fn poster(cache_root: &Path, mut r: Recording) -> Recording {
     let dir = cache_root.join("posters").join(cache_key(&r.path));
-    let (pic, facts) = (dir.join("still.jpg"), dir.join("facts"));
+    let (pic, small, facts) = (dir.join("still.jpg"), dir.join("card.jpg"), dir.join("facts"));
     if let Ok(d) = tokio::fs::read_to_string(&facts).await {
         let mut d = d.split(' ');
         r.duration = d.next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
         r.tracks = d.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-        r.poster = pic.exists().then(|| pic.to_string_lossy().into_owned());
-        // So that opening it doesn't have to wait for this.
-        let _ = probe_once(cache_root, &r.path).await;
+        r.poster = tokio::fs::try_exists(&pic).await.unwrap_or(false).then(|| pic.to_string_lossy().into_owned());
+        r.card = tokio::fs::try_exists(&small).await.unwrap_or(false).then(|| small.to_string_lossy().into_owned());
+        // So that opening it doesn't have to wait for this. Only its presence matters here.
+        if !tokio::fs::try_exists(dir.join("info.json")).await.unwrap_or(false) {
+            let _ = probe_once(cache_root, &r.path).await;
+        }
         return r;
     }
     // Fails for a file that is still being recorded. It isn't cached then, so the next look retries.
@@ -287,127 +329,177 @@ pub async fn poster(cache_root: &Path, mut r: Recording) -> Recording {
     }
     let Ok(mut cmd) = sidecar_cmd("ffmpeg") else { return r };
     cmd.args(["-v", "error", "-y", "-skip_frame", "nokey", "-ss", &format!("{:.2}", info.duration / 2.0), "-i", &r.path])
-        .args(["-an", "-sn", "-frames:v", "1", "-vf", "scale=-2:540", "-q:v", "4"])
+        .args(["-an", "-sn", "-frames:v", "1", "-filter_complex", "[0:v:0]scale=-2:540,split[big][s];[s]scale=-2:270[small]"])
+        .args(["-map", "[big]", "-q:v", "4"])
         .arg(&pic)
+        .args(["-map", "[small]", "-frames:v", "1", "-q:v", "4"])
+        .arg(&small)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     if let Ok(mut child) = cmd.spawn() {
         bind_to_job(&child);
         if child.wait().await.is_ok_and(|s| s.success()) && pic.exists() {
             r.poster = Some(pic.to_string_lossy().into_owned());
+            r.card = small.exists().then(|| small.to_string_lossy().into_owned());
             let _ = tokio::fs::write(&facts, format!("{} {}", r.duration, r.tracks)).await;
-            prune(&cache_root.join("posters"), 200);
         }
     }
     r
 }
 
-/// ~`count` evenly spaced thumbnails, decoded from keyframes only. Cached per file.
-pub async fn thumbnails(cache_root: &Path, path: &str, duration: f64, count: u32, rotated: bool) -> Result<Vec<Thumb>> {
-    let dir: PathBuf = cache_root.join("thumbs").join(cache_key(path));
-    let index = dir.join("index.json");
-    if let Ok(s) = tokio::fs::read_to_string(&index).await {
-        if let Ok(v) = serde_json::from_str::<Vec<Thumb>>(&s) {
-            if !v.is_empty() {
-                return Ok(v);
+/// Keeps the newest 200 posters, so the cache doesn't grow forever.
+pub async fn prune_posters(cache_root: &Path) {
+    let root = cache_root.join("posters");
+    let _ = tokio::task::spawn_blocking(move || prune(&root, 200)).await;
+}
+
+/// What `strip` has so far. Each replaces the one before it.
+pub enum Strip {
+    /// In order, from the start of the video. `true` once these are all.
+    Thumbs(Vec<Thumb>, bool),
+    /// The loudness of every audio track. What isn't read yet is silent.
+    Waves(Vec<Vec<u8>>),
+}
+
+/// How often `strip` tells what it has.
+const SHOW_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The timeline's thumbnails and waveforms, told to `on` while they're being made. `tracks` 0
+/// leaves the waves out. Each is cached per file.
+///
+/// Two ffmpeg runs, side by side. One that makes both has to read the whole file, gigabytes. On
+/// its own, each skips what it doesn't need in an MP4: a tenth of the reading or less.
+pub async fn strip(cache_root: &Path, path: &str, duration: f64, count: u32, rotated: bool, tracks: usize, on: impl Fn(Strip)) {
+    let thumbs = async {
+        match thumbnails(cache_root, path, duration, count, rotated, |t| on(Strip::Thumbs(t, false))).await {
+            Some(t) => on(Strip::Thumbs(t, true)),
+            // Nothing that a failed try already showed stays: its files are gone.
+            None => on(Strip::Thumbs(Vec::new(), true)),
+        }
+    };
+    let waves = async {
+        if let Ok(w) = waves(cache_root, path, duration, tracks, |w| on(Strip::Waves(w))).await {
+            if !w.is_empty() {
+                on(Strip::Waves(w));
             }
         }
+    };
+    tokio::join!(thumbs, waves);
+}
+
+/// About `count` thumbnails, evenly spaced, from keyframes only.
+async fn thumbnails(cache_root: &Path, path: &str, duration: f64, count: u32, rotated: bool, on: impl Fn(Vec<Thumb>)) -> Option<Vec<Thumb>> {
+    let dir = cache_root.join("thumbs").join(cache_key(path));
+    if let Some(t) = cached_thumbs(&dir).await {
+        return Some(t);
     }
     let _ = tokio::fs::remove_dir_all(&dir).await;
-    tokio::fs::create_dir_all(&dir).await?;
+    tokio::fs::create_dir_all(&dir).await.ok()?;
     let interval = (duration / count.max(1) as f64).max(0.5);
     let select = format!("select='isnan(prev_selected_t)+gte(t-prev_selected_t,{interval:.3})'");
-
-    // Try the GPU path first, fall back to CPU decoding.
-    let attempts: [(&[&str], String); 2] = [
+    // The GPU first, if there is an NVIDIA one; GPU frames aren't turned, so not for turned video.
+    // Names of their own, as a failed try's pictures may be on the screen.
+    let attempts: [(&str, &[&str], String); 2] = [
         (
+            "g",
             &["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
-            format!("{select},scale_cuda=-2:108:format=nv12,hwdownload,format=nv12,showinfo"),
+            format!("{select},scale_cuda=-2:108,hwdownload,format=nv12,showinfo"),
         ),
-        (&[], format!("{select},scale=-2:108:flags=fast_bilinear,showinfo")),
+        ("c", &[], format!("{select},scale=-2:108:flags=fast_bilinear,showinfo")),
     ];
-    // GPU frames aren't auto-rotated, so those thumbnails would come out sideways.
-    for (hw, vf) in attempts.iter().skip(rotated as usize) {
-        let pattern = dir.join("%04d.jpg");
-        let mut cmd = sidecar_cmd("ffmpeg")?;
-        cmd.args(["-hide_banner", "-nostats", "-y", "-skip_frame", "nokey"])
+    let skip = usize::from(rotated || !super::gpu::has_nvidia());
+    for (name, hw, vf) in attempts.iter().skip(skip) {
+        let file = |i: usize| dir.join(format!("{name}{:04}.jpg", i + 1));
+        // `-discard` is for the file's reader, so it skips the rest on the disk. `-skip_frame` is
+        // for the decoder: not every format can do the first. A picture gets its name once it's whole.
+        let mut child = sidecar_cmd("ffmpeg")
+            .ok()?
+            .args(["-hide_banner", "-nostats", "-y", "-discard:v", "nokey", "-skip_frame:v", "nokey"])
             .args(hw.iter())
             .arg("-i")
             .arg(path)
-            .args(["-an", "-sn", "-dn", "-vf", vf, "-fps_mode", "vfr", "-q:v", "5"])
-            .arg(&pattern)
-            .stderr(std::process::Stdio::piped());
-        let mut child = cmd.spawn()?;
+            .args(["-map", "0:v:0", "-vf", vf, "-fps_mode", "vfr", "-q:v", "5", "-atomic_writing", "1"])
+            .arg(dir.join(format!("{name}%04d.jpg")))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
         bind_to_job(&child);
-        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        let mut times = Vec::new();
-        while let Some(l) = lines.next_line().await? {
-            if l.contains("Parsed_showinfo") {
-                if let Some(p) = l.find("pts_time:") {
-                    let rest = &l[p + 9..];
-                    let num: String = rest.chars().take_while(|c| !c.is_whitespace()).collect();
-                    if let Ok(t) = num.parse::<f64>() {
-                        times.push(t);
-                    }
+        let mut lines = BufReader::new(child.stderr.take()?).lines();
+        let (mut thumbs, mut waiting) = (Vec::new(), std::collections::VecDeque::new());
+        let mut told = std::time::Instant::now();
+        let mut n = 0;
+        while let Ok(Some(l)) = lines.next_line().await {
+            let Some(p) = l.find("pts_time:").filter(|_| l.contains("Parsed_showinfo")) else { continue };
+            let num: String = l[p + 9..].chars().take_while(|c| !c.is_whitespace()).collect();
+            let Ok(t) = num.parse::<f64>() else { continue };
+            waiting.push_back(Thumb { t, path: file(n).to_string_lossy().into_owned() });
+            n += 1;
+            // They're written a little after they're announced.
+            if thumbs.is_empty() || told.elapsed() >= SHOW_EVERY {
+                let had = thumbs.len();
+                while waiting.front().is_some_and(|w| Path::new(&w.path).exists()) {
+                    thumbs.extend(waiting.pop_front());
+                }
+                if thumbs.len() > had {
+                    told = std::time::Instant::now();
+                    on(thumbs.clone());
                 }
             }
         }
-        let ok = child.wait().await.map(|s| s.success()).unwrap_or(false);
-        if ok && !times.is_empty() {
-            let thumbs: Vec<Thumb> = times
-                .iter()
-                .enumerate()
-                .map(|(i, t)| Thumb {
-                    t: *t,
-                    path: dir.join(format!("{:04}.jpg", i + 1)).to_string_lossy().into_owned(),
-                })
-                .filter(|th| Path::new(&th.path).exists())
-                .collect();
-            tokio::fs::write(&index, serde_json::to_string(&thumbs)?)
-                .await
-                .context("writing thumbnail index")?;
-            let root = cache_root.join("thumbs");
-            let _ = tokio::task::spawn_blocking(move || prune(&root, 200)).await;
-            return Ok(thumbs);
+        let ok = child.wait().await.is_ok_and(|s| s.success());
+        thumbs.extend(waiting.into_iter().filter(|w| Path::new(&w.path).exists()));
+        if !ok || thumbs.is_empty() {
+            continue;
         }
+        if let Ok(json) = serde_json::to_string(&thumbs) {
+            let _ = tokio::fs::write(dir.join("index.json"), json).await;
+        }
+        let root = cache_root.join("thumbs");
+        let _ = tokio::task::spawn_blocking(move || prune(&root, 200)).await;
+        return Some(thumbs);
     }
-    Err(anyhow!("could not generate thumbnails"))
+    None
 }
 
-/// Loudness over time of every audio track, 0-255 per slice, for the timeline. Decodes all the
-/// audio, so it reads the whole file once. Cached per file.
-pub async fn waves(cache_root: &Path, path: &str, duration: f64, tracks: usize) -> Result<Vec<Vec<u8>>> {
-    // More than 8 channels have no standard layout to merge them in.
-    let tracks = tracks.min(8);
-    if tracks == 0 || duration <= 0.0 {
-        return Ok(Vec::new());
-    }
-    let dir = cache_root.join("waves").join(cache_key(path));
-    let file = dir.join("waves.bin");
-    if let Ok(b) = tokio::fs::read(&file).await {
-        if !b.is_empty() && b.len() % tracks == 0 {
-            return Ok(b.chunks(b.len() / tracks).map(<[u8]>::to_vec).collect());
-        }
-    }
-    const RATE: usize = 8000;
-    let bins = ((duration * 20.0) as usize).clamp(200, 12_000);
-    let per_bin = ((duration * RATE as f64) as usize / bins).max(1);
-    // All tracks side by side in one stream, so the file is read once. Padded, as the merge ends
-    // with the shortest one.
+async fn cached_thumbs(dir: &Path) -> Option<Vec<Thumb>> {
+    let s = tokio::fs::read_to_string(dir.join("index.json")).await.ok()?;
+    serde_json::from_str::<Vec<Thumb>>(&s).ok().filter(|v| !v.is_empty())
+}
+
+async fn cached_waves(dir: &Path, tracks: usize) -> Option<Vec<Vec<u8>>> {
+    let b = tokio::fs::read(dir.join("waves.bin")).await.ok()?;
+    (!b.is_empty() && b.len() % tracks == 0).then(|| b.chunks(b.len() / tracks).map(<[u8]>::to_vec).collect())
+}
+
+async fn save_waves(dir: &Path, waves: &[Vec<u8>]) -> Result<()> {
+    tokio::fs::create_dir_all(dir).await?;
+    tokio::fs::write(dir.join("waves.bin"), waves.concat()).await?;
+    Ok(())
+}
+
+const RATE: usize = 8000;
+
+/// Every track mono at `RATE`, side by side in one stream labelled `[out]`. Padded, as the merge
+/// ends with the shortest one.
+fn wave_graph(duration: f64, tracks: usize) -> String {
     let mut graph: String = (0..tracks)
         .map(|t| format!("[0:a:{t}]aformat=sample_fmts=s16:sample_rates={RATE}:channel_layouts=mono,apad=whole_dur={duration:.3}[a{t}];"))
         .collect();
     graph.extend((0..tracks).map(|t| format!("[a{t}]")));
     graph.push_str(&if tracks > 1 { format!("amerge=inputs={tracks}[out]") } else { "anull[out]".into() });
-    let mut child = sidecar_cmd("ffmpeg")?
-        .args(["-v", "error", "-vn", "-sn", "-dn", "-i", path, "-filter_complex", &graph, "-map", "[out]", "-f", "s16le", "-"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-    bind_to_job(&child);
-    let mut out = child.stdout.take().unwrap();
+    graph
+}
+
+/// Loudest moments per slice of time, from the samples `wave_graph` makes. `on` gets what is there
+/// now and then.
+async fn read_peaks(mut out: impl tokio::io::AsyncRead + Unpin, duration: f64, tracks: usize, on: impl Fn(Vec<Vec<u8>>)) -> Result<Vec<Vec<u8>>> {
+    let bins = ((duration * 20.0) as usize).clamp(200, 12_000);
+    let per_bin = ((duration * RATE as f64) as usize / bins).max(1);
     let mut peaks = vec![vec![0u16; bins]; tracks];
     let (mut buf, mut have, mut frame) = (vec![0u8; 1 << 16], 0, 0usize);
+    let heights = |peaks: &[Vec<u16>]| peaks.iter().map(|p| wave_heights(p)).collect::<Vec<_>>();
+    let mut told = std::time::Instant::now();
     loop {
         let n = out.read(&mut buf[have..]).await?;
         if n == 0 {
@@ -427,14 +519,44 @@ pub async fn waves(cache_root: &Path, path: &str, duration: f64, tracks: usize) 
         }
         buf.copy_within(whole..have, 0);
         have -= whole;
+        if told.elapsed() >= SHOW_EVERY {
+            on(heights(&peaks));
+            told = std::time::Instant::now();
+        }
     }
-    if !child.wait().await?.success() || frame == 0 {
+    if frame == 0 {
         return Err(anyhow!("could not read the audio"));
     }
-    let waves: Vec<Vec<u8>> = peaks.iter().map(|p| wave_heights(p)).collect();
-    tokio::fs::create_dir_all(&dir).await?;
-    tokio::fs::write(&file, waves.concat()).await?;
-    prune(&cache_root.join("waves"), 200);
+    Ok(heights(&peaks))
+}
+
+/// Loudness over time of every audio track, 0-255 per slice, for the timeline. Decodes all the
+/// audio, and skips the video. Cached per file. `on` gets what is there while it's being read.
+async fn waves(cache_root: &Path, path: &str, duration: f64, tracks: usize, on: impl Fn(Vec<Vec<u8>>)) -> Result<Vec<Vec<u8>>> {
+    // More than 8 channels have no standard layout to merge them in.
+    let tracks = tracks.min(8);
+    if tracks == 0 || duration <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let dir = cache_root.join("waves").join(cache_key(path));
+    if let Some(w) = cached_waves(&dir, tracks).await {
+        return Ok(w);
+    }
+    let graph = wave_graph(duration, tracks);
+    let mut child = sidecar_cmd("ffmpeg")?
+        .args(["-v", "error", "-vn", "-sn", "-dn", "-i", path, "-filter_complex", &graph, "-map", "[out]", "-f", "s16le", "-"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    bind_to_job(&child);
+    let waves = read_peaks(child.stdout.take().unwrap(), duration, tracks, on).await;
+    if !child.wait().await?.success() {
+        return Err(anyhow!("could not read the audio"));
+    }
+    let waves = waves?;
+    save_waves(&dir, &waves).await?;
+    let root = cache_root.join("waves");
+    let _ = tokio::task::spawn_blocking(move || prune(&root, 200)).await;
     Ok(waves)
 }
 
@@ -488,11 +610,48 @@ mod tests {
         assert!(ok);
         let path = src.to_string_lossy();
         for pass in ["fresh", "cached"] {
-            let w = waves(&dir, &path, 3.0, 2).await.unwrap();
+            let w = waves(&dir, &path, 3.0, 2, |_| {}).await.unwrap();
             assert_eq!(w.len(), 2, "{pass}");
             let at = |t: usize, s: f64| w[t][(s / 3.0 * w[t].len() as f64) as usize];
             assert!(at(0, 0.5) > 200 && at(0, 1.5) == 0, "{pass}");
             assert!(at(1, 0.5) == 0 && at(1, 1.5) > 200 && at(1, 2.5) == 0, "{pass}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Both come, the pictures in order and each a whole file, and the second time from the cache.
+    #[tokio::test]
+    async fn the_strip_arrives_in_order() {
+        let dir = std::env::temp_dir().join(format!("clipdat-strip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.mp4");
+        let ok = sidecar_cmd("ffmpeg")
+            .unwrap()
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=d=20:s=640x360:r=30", "-f", "lavfi", "-i", "sine=d=20"])
+            .args(["-c:v", "mpeg4", "-g", "30", "-c:a", "aac"])
+            .arg(&src)
+            .status()
+            .await
+            .unwrap()
+            .success();
+        assert!(ok);
+        for pass in ["fresh", "cached"] {
+            let parts = std::sync::Mutex::new(Vec::new());
+            strip(&dir, &src.to_string_lossy(), 20.0, 10, false, 1, |s| parts.lock().unwrap().push(s)).await;
+            let (mut thumbs, mut done, mut waves) = (Vec::new(), false, Vec::new());
+            for p in parts.into_inner().unwrap() {
+                match p {
+                    Strip::Thumbs(t, all) => {
+                        assert!(!done && t.len() >= thumbs.len(), "{pass}");
+                        (thumbs, done) = (t, all);
+                    }
+                    Strip::Waves(w) => waves = w,
+                }
+            }
+            assert!(done && thumbs.len() == 10, "{pass}: {}", thumbs.len());
+            assert!(thumbs.is_sorted_by(|a, b| a.t < b.t), "{pass}");
+            assert!(thumbs.iter().all(|t| std::fs::read(&t.path).unwrap().ends_with(&[0xff, 0xd9])), "{pass}");
+            assert!(waves.len() == 1 && waves[0].iter().filter(|v| **v > 150).count() > waves[0].len() * 9 / 10, "{pass}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

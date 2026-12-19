@@ -45,16 +45,17 @@ There are no upload sites, no re-encoding guesswork, and no 400 MB files to trim
 - **Keep last 15 s / 30 s / 1 min** buttons for instant replays, where the good part is at the end.
 - **A waveform for every audio track.** Tick the ones that go into the clip: the full mix, just the game, game + mic… each with its own volume. You hear the result while you edit, and Clipdat remembers it per recorder.
 - **16:9, 1:1 or 9:16** with one click, shown on the video.
-- **HUD layouts** for upright and square clips: the gameplay fills the clip, or fits in it over a blurred copy of itself or a colour, with the kill feed, scoreboard, minimap or facecam cut out of the recording and placed on top. Every part can have rounded corners, a border, a shadow and see-through. A part the game draws at an angle can be turned and slanted to match and comes out straight; a round or odd-shaped one can be traced round (point by point or freehand) so only it shows; and any part can be turned or slanted on the clip. Make a layout once per game and pick it from **HUD** next to the shape buttons; it fits every recording of the same shape, at any resolution. Layouts can be copied and pasted to share them.
-- **Multiple parts** per video. Export them joined into one clip, or as separate files.
-- Mark the start and end with **I** / **O** while the video plays, and nudge frame by frame with **,** and **.**
+- **HUD layouts** for upright and square clips: the gameplay fills the clip, or fits in it over a blurred copy of itself or a color, with the kill feed, scoreboard, minimap or facecam cut out of the recording and placed on top. Every piece can have rounded corners, a border, a shadow and see-through. A piece the game draws at an angle can be turned and slanted to match and comes out straight; a round or odd-shaped one can be traced round (point by point or freehand) so only it shows; and any piece can be turned or slanted on the clip. Add **text** too: a title or your name, in a choice of fonts, bold or italic, with an outline, a shadow and a box behind it in any color (pick it, or type a hex code). The editor snaps pieces to the clip's edges and middle and to each other, with guide lines, and has a **grid**, **Ctrl+Z** / **Ctrl+Y**, **Shift**-drag to move straight or keep a cut-out's shape, **Alt**-drag to size around the middle and **Ctrl**-drag to place freely; pieces snap clear of TikTok's and Shorts' buttons. A slider picks which moment of the recording the editor shows, and the player plays the clip through the layout, live, as it will be exported. Layouts work in the recording's own shape too (**Original**), e.g. for a facecam on a 16:9 clip. Make a layout once per game, or start from one made for Valorant, CS2, Fortnite, Apex, Overwatch 2, Call of Duty, League or Rocket League, and pick it from **HUD** next to the shape buttons; Clipdat uses it again for every recording of that game. It fits every recording of the same shape, at any resolution. Layouts can be exported to a file and imported, or copied and pasted, to share them.
+- **Multiple parts** per video. Export them joined into one clip, or as separate files. They never overlap, and **Ctrl+Z** / **Ctrl+Y** take changes to them back and forth.
+- Mark the start and end with **A** / **D** while the video plays, right next to **C**, and nudge frame by frame with **Z** and **X**: clipping needs one hand.
+- **Speed** from 0.25× to 4× (**[** / **]**): slow motion or sped up, with the sound kept at its pitch.
 
 ### Exports that fit
 | Pick | What you get |
 |---|---|
 | **10, 20, 50 or 500 MB**, or your own size | Clipdat **looks at your footage** first: a hectic fight gets the resolution that keeps it clean, a calm scene stays in 1080p. Then it encodes up to the limit and **checks the result**. You never get a file that's too big. |
-| **Best quality** | Constant quality, at whatever size that takes. |
-| **Original** | Cuts without re-encoding, nearly instantly, with zero quality loss. |
+| **Best quality** | As good as you set it, at whatever size that takes. |
+| **Original quality** | Cuts without re-encoding, nearly instantly, with zero quality loss. |
 
 - The resolution and the quality to expect are shown **before you export**.
 - **NVIDIA NVENC** H.264, HEVC and AV1. Decoding, scaling and encoding all happen on the GPU, many times faster than real time.
@@ -78,6 +79,8 @@ Choose how every new clip starts (length, size, shape, format), how files are na
 
 There's also a **portable zip** if you'd rather not install anything. Extract it anywhere and run `clipdat.exe`. It tells you about new versions, but you replace the folder yourself.
 
+**Clipdat Nightly** is for trying new things early. It's a test build, so expect bugs. Find the newest one marked *Pre-release* under [all releases](../../releases) and run its `Clipdat-Nightly-Setup-….exe`. It installs next to Clipdat as an app of its own (purple icon), starts with a copy of your settings, and then keeps its own. It updates itself to newer nightlies only, and Clipdat never becomes a nightly. Uninstall it whenever you like; Clipdat isn't affected.
+
 > **"Windows protected your PC"?** Clipdat isn't code-signed yet, so SmartScreen doesn't recognize it. Click **More info → Run anyway**.
 
 ### Requirements
@@ -89,14 +92,16 @@ There's also a **portable zip** if you'd rather not install anything. Extract it
 | Key | Action | | Key | Action |
 |---|---|---|---|---|
 | `Space` | Play / pause | | `C` | Clip mode |
-| `←` `→` | Skip 5 s (`Shift`: 1 s) | | `I` / `O` | Set clip start / end |
-| `,` `.` | Previous / next frame | | `N` | Add a part |
+| `←` `→` | Skip 5 s (`Shift`: 1 s) | | `A` / `D` | Set clip start / end, `Shift` to go there |
+| `Z` `X` | Previous / next frame (also `,` `.`) | | `N` | Add a part |
+| `[` `]` `\` | Slower / faster / normal speed | | `R` | Loop the part (also `L`) |
 | `Home` `End` | Start / end of the video | | `Del` | Delete part |
 | `↑` `↓` | Volume | | `E` | Options |
 | `M` | Mute | | `Ctrl+E` | Export |
 | `F` | Fullscreen (or double-click) | | `+` `-` `0` | Zoom the timeline / show all |
 | `Ctrl+O` | Open file | | `Ctrl+,` | Settings |
-| `I` | Details of the video (`Ctrl+I` while clipping) | | `Esc` | Undo a drag, close, go back |
+| `I` | Details of the video | | `Ctrl+Z` / `Ctrl+Y` | Undo / redo changes to the parts |
+| | | | `Esc` | Cancel a drag, close, go back |
 
 You can also drop a file onto the window, drag the video to move the window, and scroll over the video to change the volume.
 
@@ -105,7 +110,7 @@ You can also drop a file onto the window, drag the video to move the window, and
 **Which format should I pick?**
 **H.264**, the default. It plays inline everywhere: desktop, browser and mobile. HEVC and AV1 are clearly sharper at the same size, but take about twice as long to export, and not every Discord client plays them inline.
 
-**Are "Original" clips cut on the exact frame?**
+**Are "Original quality" clips cut on the exact frame?**
 Yes. The few frames before your start point that can't be removed without re-encoding are hidden, and players skip them. If you join several parts, each later part starts on the keyframe before its start point. The timeline shows how far that is.
 
 **My clip is long. Will it still fit in 20 MB?**

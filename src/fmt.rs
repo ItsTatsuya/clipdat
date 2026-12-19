@@ -17,6 +17,23 @@ pub fn long(t: f64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}.{c:02}") } else { format!("{m:02}:{s:02}.{c:02}") }
 }
 
+fn digits(n: u64) -> usize {
+    n.checked_ilog10().map_or(1, |d| d as usize + 1)
+}
+
+/// How long [`short`] would be, without writing it.
+pub fn short_len(t: f64) -> usize {
+    let t = t.max(0.0) as u64;
+    let (h, m) = (t / 3600, (t % 3600) / 60);
+    if h > 0 { digits(h) + 6 } else { digits(m) + 3 }
+}
+
+/// How long [`long`] would be, without writing it.
+pub fn long_len(t: f64) -> usize {
+    let h = (t.max(0.0) * 100.0).round() as u64 / 360_000;
+    if h > 0 { digits(h) + 9 } else { 8 }
+}
+
 /// Like [`long`], with tenths of a second: the clock while it plays. Cut, not rounded, so it
 /// changes when the tenth does.
 pub fn tenths(t: f64) -> String {
@@ -93,6 +110,7 @@ fn days(y: u32, m: u32, d: u32) -> i64 {
 }
 
 /// A recording's title, when it was made, and whether the name told us (so `title` is a game).
+#[derive(Clone)]
 pub struct Label {
     pub title: String,
     pub when: String,
@@ -141,6 +159,14 @@ pub fn nearest(thumbs: &[Thumb], t: f64) -> Option<&Thumb> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lengths_match_the_text() {
+        for t in [0.0, 9.99, 59.999, 61.0, 599.0, 600.0, 3599.996, 3600.0, 36_000.0, 360_000.0, -3.0] {
+            assert_eq!(short_len(t), short(t).len(), "{t}");
+            assert_eq!(long_len(t), long(t).len(), "{t}");
+        }
+    }
 
     #[test]
     fn formats() {

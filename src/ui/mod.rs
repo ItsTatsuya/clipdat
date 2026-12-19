@@ -7,6 +7,7 @@ mod layout_paint;
 mod layout_view;
 pub mod icons;
 pub mod live;
+mod parts;
 pub mod still;
 mod settings_view;
 mod sheet;

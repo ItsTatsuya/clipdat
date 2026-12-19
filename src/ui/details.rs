@@ -1,4 +1,4 @@
-//! The details panel (I, or Ctrl+I while clipping): what the file is, in plain words, and how
+//! The details panel (I): what the file is, in plain words, and how
 //! it's playing right now. mpv's own stats page shows the same things as raw property names.
 
 use std::time::Duration;
@@ -30,13 +30,25 @@ pub struct State {
     task: Option<Task<()>>,
 }
 
+impl State {
+    pub fn close(&mut self) {
+        (self.open, self.task) = (false, None);
+    }
+
+    /// Another file plays: what was read about the last one says nothing about it.
+    pub fn forget_playback(&mut self) {
+        self.live.clear();
+    }
+}
+
 impl Clipdat {
     pub fn toggle_details(&mut self, cx: &mut Context<Self>) {
-        self.details.open = !self.details.open;
-        if !self.details.open {
-            self.details.task = None;
-            return;
+        if self.details.open {
+            return self.details.close();
         }
+        self.details.open = true;
+        // They're in the same place.
+        self.sheet_open = false;
         let mpv = self.mpv.clone();
         self.details.task = Some(cx.spawn(async move |this, cx| loop {
             // The file's facts, again when another file plays.
@@ -49,11 +61,18 @@ impl Clipdat {
                     cx.notify();
                 });
             }
-            if let Some(m) = mpv.clone() {
+            // Nothing plays on the start screen.
+            let playing = this.update(cx, |this, _| this.path.is_some()).unwrap_or(false);
+            if let Some(m) = mpv.clone().filter(|_| playing) {
+                // All asked at once: one after another, each waited for mpv's answer.
                 let props = backend::run(async move {
+                    let asks = LIVE_PROPS.iter().map(|p| {
+                        let m = m.clone();
+                        async move { (*p, m.command(vec![json!("get_property"), json!(p)]).await) }
+                    });
                     let mut out = serde_json::Map::new();
-                    for p in LIVE_PROPS {
-                        if let Ok(v) = m.command(vec![json!("get_property"), json!(p)]).await {
+                    for (p, v) in futures::future::join_all(asks).await {
+                        if let Ok(v) = v {
                             out.insert(p.to_string(), v);
                         }
                     }
@@ -61,21 +80,35 @@ impl Clipdat {
                 })
                 .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.details.live = live_rows(&props);
-                    cx.notify();
+                    // Drawn again only when something it shows changed: paused, nothing does.
+                    let rows = live_rows(&props);
+                    if rows != this.details.live {
+                        this.details.live = rows;
+                        cx.notify();
+                    }
                 });
             }
             cx.background_executor().timer(Duration::from_secs(1)).await;
         }));
     }
 
-    pub fn details_panel(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn details_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let e = self.glide("details", 0., 1., 150);
         let path = self.path.as_deref().unwrap_or_default();
         let facts = self.details.facts.as_ref().filter(|(p, _)| p == path).map(|(_, s)| s.clone());
         let mut sections = facts.unwrap_or_else(|| vec![Section { title: "File".into(), rows: vec![("".into(), "Reading…".into())] }]);
         if !self.details.live.is_empty() {
-            sections.push(Section { title: "Playback".into(), rows: self.details.live.clone() });
+            let mut rows = self.details.live.clone();
+            if !rows.iter().any(|(k, _)| k == "Hearing") {
+                let n = self.audio_track_count();
+                let what = match (n, self.settings.adv.picked_tracks(n).len()) {
+                    (0, _) => "This video has no sound",
+                    (_, 0) => "Nothing, no track is picked",
+                    _ => "A mix of the picked tracks",
+                };
+                rows.push(("Hearing".into(), what.into()));
+            }
+            sections.push(Section { title: "Playback".into(), rows });
         }
         let bottom = if self.clip_on { self.dock_h + GAP * 2. } else { 110. };
         div()
@@ -95,25 +128,27 @@ impl Clipdat {
                     .opacity(e)
                     .w(px(430.))
                     .max_h_full()
-                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
                     .rounded(px(20.))
                     .shadow_lg()
                     .children(panel_face(20.))
-                    .px(px(20.))
                     .pt(px(14.))
-                    .pb(px(18.))
+                    .pb(px(10.))
                     .font_features(tnum())
                     .child(
                         div()
                             .relative()
+                            .flex_none()
+                            .px(px(20.))
                             .flex()
                             .items_center()
                             .justify_between()
                             .mb(px(4.))
                             .child(div().text_size(tx(17.)).child("Details"))
-                            .child(div().flex().items_center().gap(px(6.)).text_size(tx(12.)).text_color(text3()).child(key_cap("Esc")).child("to close")),
+                            .child(self.ib("details-x", "x", 18., 32., cx, |this, _, cx| this.toggle_details(cx)).mr(px(-8.)).map(tip("Close", &["I"]))),
                     )
-                    .children(sections.into_iter().map(|s| {
+                    .child(self.scroller("details-body", div().id("details-body").min_h(px(0.)), div().px(px(20.)).pb(px(8.)).children(sections.into_iter().map(|s| {
                         div()
                             .relative()
                             .mt(px(12.))
@@ -129,7 +164,7 @@ impl Clipdat {
                                     .child(div().w(px(130.)).flex_none().text_color(text2()).child(SharedString::from(k)))
                                     .child(div().flex_1().min_w(px(0.)).child(SharedString::from(v)))
                             }))
-                    })),
+                    })))),
             )
     }
 }
@@ -210,11 +245,11 @@ pub fn sections(path: &str, j: &Value) -> Vec<Section> {
         }
         let pix = v["pix_fmt"].as_str().unwrap_or_default();
         if !pix.is_empty() {
-            rows.push(("Colour depth".into(), pixel_format(pix)));
+            rows.push(("Color depth".into(), pixel_format(pix)));
         }
         rows.push(("Dynamic range".into(), dynamic_range(v["color_transfer"].as_str().unwrap_or_default(), v["color_primaries"].as_str().unwrap_or_default())));
         if let Some(r) = v["color_range"].as_str() {
-            rows.push(("Colour range".into(), match r {
+            rows.push(("Color range".into(), match r {
                 "pc" | "jpeg" => "Full (0–255)".into(),
                 "tv" | "mpeg" => "Limited (16–235), the usual for video".into(),
                 o => o.into(),
@@ -273,8 +308,8 @@ fn fps_text(f: f64) -> String {
 }
 
 pub fn bytes(b: f64) -> String {
-    const G: f64 = 1024.0 * 1024.0 * 1024.0;
-    if b >= G { format!("{} GB", trim_num(b / G, 2)) } else { format!("{} MB", trim_num(b / 1024.0 / 1024.0, 1)) }
+    // As everywhere in Clipdat (and in the limits of chat apps), a megabyte is a million bytes.
+    if b >= 1e9 { format!("{} GB", trim_num(b / 1e9, 2)) } else { format!("{} MB", trim_num(b / 1e6, 1)) }
 }
 
 pub fn bitrate(bps: f64) -> String {
@@ -387,11 +422,11 @@ pub fn pixel_format(p: &str) -> String {
     // The depth follows the layout ("yuv420p10le", "p010le"); "nv12" is 8-bit.
     let bits = if p.contains("p12") || p.starts_with("p012") { 12 } else if p.contains("p10") || p.starts_with("p010") { 10 } else { 8 };
     let chroma = if p.contains("444") || p.starts_with("gbr") || p.starts_with("rgb") || p.starts_with("bgr") {
-        "full colour detail (4:4:4)"
+        "full color detail (4:4:4)"
     } else if p.contains("422") {
-        "half colour detail (4:2:2)"
+        "half color detail (4:2:2)"
     } else {
-        "quarter colour detail (4:2:0), the usual"
+        "quarter color detail (4:2:0), the usual"
     };
     format!("{bits}-bit, {chroma}")
 }
@@ -400,7 +435,7 @@ fn dynamic_range(trc: &str, primaries: &str) -> String {
     match trc {
         "smpte2084" => "HDR10 (PQ)".into(),
         "arib-std-b67" => "HDR (HLG)".into(),
-        _ if primaries == "bt2020" => "SDR, wide colour (BT.2020)".into(),
+        _ if primaries == "bt2020" => "SDR, wide color (BT.2020)".into(),
         _ => "SDR".into(),
     }
 }
@@ -446,8 +481,8 @@ pub fn live_rows(p: &Value) -> Vec<(String, String)> {
     match (p["current-tracks/audio/id"].as_u64(), p["current-tracks/audio/title"].as_str()) {
         (Some(id), Some(t)) if !t.is_empty() => rows.push(("Hearing".into(), format!("Track {id} · {t}"))),
         (Some(id), _) => rows.push(("Hearing".into(), format!("Track {id}"))),
-        // A mix of several tracks plays through a filter, not as one track.
-        _ => rows.push(("Hearing".into(), "A mix of the picked tracks".into())),
+        // A mix of several tracks plays through a filter, not as one track: `details_panel` knows.
+        _ => {}
     }
     rows
 }
@@ -461,13 +496,13 @@ mod tests {
         assert_eq!(resolution(2560, 1440), "2560 × 1440  (1440p, QHD, 16:9)");
         assert_eq!(resolution(1080, 1920), "1080 × 1920  (1080p, Full HD, 9:16)");
         assert_eq!(resolution(3440, 1440), "3440 × 1440  (1440p, QHD, 21:9)");
-        assert_eq!(pixel_format("yuv420p10le"), "10-bit, quarter colour detail (4:2:0), the usual");
-        assert_eq!(pixel_format("nv12"), "8-bit, quarter colour detail (4:2:0), the usual");
+        assert_eq!(pixel_format("yuv420p10le"), "10-bit, quarter color detail (4:2:0), the usual");
+        assert_eq!(pixel_format("nv12"), "8-bit, quarter color detail (4:2:0), the usual");
         assert_eq!(bitrate(12_400_000.0), "12.4 Mbps");
         assert_eq!(bitrate(160_000.0), "160 kbps");
         assert_eq!(fps_text(59.94), "59.94");
         assert_eq!(fps_text(143.998), "144");
-        assert_eq!(bytes(1.5 * 1024.0 * 1024.0 * 1024.0), "1.5 GB");
+        assert_eq!(bytes(1.5e9), "1.5 GB");
         assert_eq!(length(83.0), "1 min 23 s");
     }
 
